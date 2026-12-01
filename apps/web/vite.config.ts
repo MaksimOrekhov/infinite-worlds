@@ -5,6 +5,8 @@ export default defineConfig({
   plugins: [vue()],
   resolve: {
     // Use Vue's browser runtime for both dependency optimization and production builds.
-    alias: [{ find: /^vue$/, replacement: 'vue/dist/vue.runtime.esm-bundler.js' }],
+    alias: [
+      { find: /^vue$/, replacement: 'vue/dist/vue.runtime.esm-bundler.js' },
+    ],
   },
 })
