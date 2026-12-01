@@ -79,5 +79,6 @@ pnpm test:smoke
 - [Архитектурные решения](docs/ARCHITECTURE.md)
 - [Хранилище кампаний и обслуживание SQLite](docs/STORAGE.md)
 - [Игровой цикл, HTTP API и тестовые кампании](docs/GAME_LOOP.md)
+- [Визуальный прототип и скриншоты для ревью](docs/UI_PROTOTYPE.md)
 - [Зависимости между GitHub Issues](docs/ROADMAP.md)
 - [Правила разработки](AGENTS.md)

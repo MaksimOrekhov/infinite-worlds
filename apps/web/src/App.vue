@@ -1,41 +1,30 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, watchEffect } from 'vue'
+import { RouterView, useRoute } from 'vue-router'
+import { usePreferences } from './stores/preferences'
 
-const serverStatus = ref('Проверяем соединение с сервером…')
+const route = useRoute()
+const preferences = usePreferences()
+const theme = computed(() =>
+  route.name === 'adventure-preview' ? preferences.theme : 'menu',
+)
 
-onMounted(async () => {
-  try {
-    const response = await fetch('/api/health')
-
-    if (!response.ok) {
-      throw new Error(`Health request returned ${response.status}`)
-    }
-
-    const health = await response.json()
-    serverStatus.value =
-      health?.status === 'ok' ? 'Сервер доступен' : 'Сервер недоступен'
-  } catch {
-    serverStatus.value = 'Сервер недоступен'
-  }
+watchEffect(() => {
+  document.documentElement.style.fontSize = preferences.scale + '%'
 })
 </script>
 
 <template>
-  <main>
-    <h1>Infinite Worlds</h1>
-    <p role="status">{{ serverStatus }}</p>
-  </main>
+  <div
+    class="world-shell"
+    :data-theme="theme"
+    :data-contrast="preferences.highContrast ? 'high' : undefined"
+    :data-scale="preferences.scale"
+    :data-motion="
+      preferences.effects && preferences.speed !== 'instant' ? 'on' : 'off'
+    "
+  >
+    <RouterView />
+    <div id="world-overlays" />
+  </div>
 </template>
-
-<style>
-body {
-  margin: 0;
-  font-family: system-ui, sans-serif;
-}
-
-main {
-  max-width: 40rem;
-  margin-inline: auto;
-  padding: clamp(1.5rem, 5vw, 3rem);
-}
-</style>
