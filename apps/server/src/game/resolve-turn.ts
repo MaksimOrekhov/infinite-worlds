@@ -20,8 +20,6 @@ type OutcomeKind =
   | 'blocked'
   | 'inspected'
   | 'moved'
-  | 'dialogue'
-  | 'clue'
   | 'resolved'
   | 'waited'
   | 'assigned'
@@ -32,14 +30,13 @@ type OutcomeKind =
   | 'arrived'
   | 'npcDied'
   | 'skipped'
-type PublicOutcome = {
-  id: string
-  visibility: 'required' | 'optional'
-  kind: OutcomeKind
-  detail?: string
-}
-export type Outcome = PublicOutcome | { id: string; visibility: 'private' }
-type Presented = Omit<PublicOutcome, 'id'>
+type Presented = { visibility: 'required' | 'optional' } & (
+  | { kind: OutcomeKind; detail?: string }
+  | { kind: 'dialogue'; detail: string; npcId: string }
+  | { kind: 'clue'; detail: string; factId: string }
+)
+export type Outcome =
+  (Presented & { id: string }) | { id: string; visibility: 'private' }
 
 const duration = { inspect: 3, talk: 2, move: 2, assign: 1, discoverClue: 1 }
 const maxTurnMinutes = 120
@@ -94,6 +91,7 @@ export function resolveTurn(
       visibility: 'required',
       kind: 'clue',
       detail: text,
+      factId,
     })
     world.playerKnowledge.push({
       factId,
@@ -407,7 +405,12 @@ export function resolveTurn(
           'dialogue.held',
           { npcId: command.npcId, topicId: topic.id },
           null,
-          { visibility: 'required', kind: 'dialogue', detail: topic.reply },
+          {
+            visibility: 'required',
+            kind: 'dialogue',
+            detail: topic.reply,
+            npcId: command.npcId,
+          },
         )
         disclose(topic.factId, seq)
         break

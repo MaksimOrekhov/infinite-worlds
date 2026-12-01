@@ -67,6 +67,8 @@ const ship = definitions(
 const s = ship.id
 
 export const southernRange: Scenario = {
+  introduction:
+    'Вы дежурный следователь на исследовательском корабле «Южный створ». После сбоя в отчёте экспедиции пропала телеметрия. До передачи вахты нужно выяснить, что случилось с записью.',
   seed: {
     settings: {
       title: 'Южный створ',
@@ -186,6 +188,8 @@ const archive = definitions(
 const a = archive.id
 
 export const municipalArchive: Scenario = {
+  introduction:
+    'Вы сотрудник муниципального архива. Посетитель запросил опись фонда, но в каталоге её нет на указанном месте. Найдите опись, чтобы выдать дело по запросу.',
   seed: {
     settings: {
       title: 'Муниципальный архив',

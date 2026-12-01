@@ -1,4 +1,8 @@
-import { visualPassportSchema } from '@infinite-worlds/contracts'
+import {
+  MAX_SCENE_BLOCKS,
+  MAX_SCENE_TEXT_LENGTH,
+  visualPassportSchema,
+} from '@infinite-worlds/contracts'
 import { z } from 'zod'
 import { actionPlanSchema } from '../game/action-plan.ts'
 
@@ -6,7 +10,7 @@ export const idSchema = z.uuid().transform((id) => id.toLowerCase())
 export const nonnegative = z.int().nonnegative()
 const positive = z.int().positive()
 const label = z.string().trim().min(1).max(200)
-const text = z.string().min(1).max(8000)
+const text = z.string().min(1).max(MAX_SCENE_TEXT_LENGTH)
 const npcStatus = z.enum(['active', 'dead'])
 const failureCode = z.enum(['temporary', 'rejected'])
 export type FailureCode = z.infer<typeof failureCode>
@@ -34,7 +38,7 @@ export const sceneDraftSchema = z.strictObject({
         z.strictObject({ type: z.literal('clue'), factId: idSchema }),
       ]),
     )
-    .max(40),
+    .max(MAX_SCENE_BLOCKS),
   choices: z.array(z.strictObject({ id: idSchema, label })).max(12),
 })
 

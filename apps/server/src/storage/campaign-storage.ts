@@ -1,7 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto'
 import {
+  failedTurn,
+  turnFailureCodeSchema,
+  turnFailurePolicy,
   turnRequestSchema,
   type PublicScene,
+  type TurnFailureCode,
   type TurnRequest,
   type TurnStatus,
 } from '@infinite-worlds/contracts'
@@ -51,7 +55,7 @@ type Reservation =
   | { status: 'reserved'; attempt: TurnAttempt; leaseUntil: number }
   | { status: 'pending' }
   | { status: 'committed'; scene: PublicScene }
-  | { status: 'failed'; reason: 'rejected' }
+  | { status: 'failed'; reason: 'rejected'; code?: TurnFailureCode }
 
 type UsageReport = z.input<typeof usageReportSchema>
 
@@ -279,11 +283,18 @@ export function openCampaignStorage(
           }
           if (turn.status === 'pending') {
             return (turn.leaseUntil ?? 0) <= clock()
-              ? { status: 'failed', reason: 'interrupted' }
+              ? failedTurn('interrupted')
               : { status: 'pending' }
           }
-          if (turn.failureCode)
-            return { status: 'failed', reason: turn.failureCode }
+          if (turn.failureCode) {
+            const code =
+              turn.failureDetail === null
+                ? turn.failureCode === 'rejected'
+                  ? 'action_rejected'
+                  : turn.failureCode
+                : turnFailureCodeSchema.parse(turn.failureDetail)
+            return failedTurn(code)
+          }
           throw new StorageError('unavailable')
         }),
       )
@@ -412,6 +423,7 @@ export function openCampaignStorage(
                 status: 'failed',
                 leaseUntil: null,
                 failureCode: 'interrupted',
+                failureDetail: null,
                 updatedAt: now,
               })
               .where(
@@ -457,6 +469,7 @@ export function openCampaignStorage(
                 status: 'failed',
                 leaseUntil: null,
                 failureCode: 'interrupted',
+                failureDetail: null,
                 updatedAt: now,
               })
               .where(
@@ -495,7 +508,13 @@ export function openCampaignStorage(
                 return { status: 'pending' }
               }
               if (existing.failureCode === 'rejected') {
-                return { status: 'failed', reason: 'rejected' }
+                return existing.failureDetail === null
+                  ? { status: 'failed', reason: 'rejected' }
+                  : {
+                      status: 'failed',
+                      reason: 'rejected',
+                      code: turnFailureCodeSchema.parse(existing.failureDetail),
+                    }
               }
             }
             if (campaign.version !== request.expectedWorldVersion) {
@@ -522,6 +541,7 @@ export function openCampaignStorage(
               leaseUntil,
               updatedAt: now,
               failureCode: null,
+              failureDetail: null,
             }
             if (existing) {
               tx.update(turns)
@@ -669,10 +689,15 @@ export function openCampaignStorage(
       })
     },
 
-    failTurn(rawAttempt: TurnAttempt, reason: FailureCode) {
+    failTurn(rawAttempt: TurnAttempt, code: FailureCode | TurnFailureCode) {
       return storageOperation(() => {
         const attempt = turnAttemptSchema.parse(rawAttempt)
-        const failureCode = failureCodeSchema.parse(reason)
+        const failureDetail =
+          code === 'rejected' ? null : turnFailureCodeSchema.parse(code)
+        const failureCode =
+          failureDetail === null
+            ? failureCodeSchema.parse(code)
+            : turnFailurePolicy[failureDetail].reason
         db.transaction(
           (tx) => {
             const now = nonnegative.parse(clock())
@@ -690,6 +715,7 @@ export function openCampaignStorage(
                 status: 'failed',
                 leaseUntil: null,
                 failureCode,
+                failureDetail,
                 updatedAt: now,
               })
               .where(liveTurn(attempt, now))

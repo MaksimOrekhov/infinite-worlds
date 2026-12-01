@@ -53,6 +53,16 @@ function additionalMigration(sql: string) {
   return localMigrations
 }
 
+function legacyMigrationsThrough(count: number) {
+  const localMigrations = join(folder, 'legacy')
+  cpSync(migrations, localMigrations, { recursive: true })
+  const path = join(localMigrations, 'meta', '_journal.json')
+  const journal = JSON.parse(readFileSync(path, 'utf8'))
+  journal.entries = journal.entries.slice(0, count)
+  writeFileSync(path, JSON.stringify(journal))
+  return localMigrations
+}
+
 it('opens the actual native binding, migrates a file, and reads it after reopening', async () => {
   if (process.env.EXPECTED_NODE_ARCH) {
     expect(process.arch).toBe(process.env.EXPECTED_NODE_ARCH)
@@ -141,13 +151,7 @@ it('backs up a WAL database, and preserves earlier data across an incremental mi
 })
 
 it('upgrades a version-0000 save with a committed action and never invents historical input', async () => {
-  const legacyMigrations = join(folder, 'legacy')
-  cpSync(migrations, legacyMigrations, { recursive: true })
-  const journalPath = join(legacyMigrations, 'meta', '_journal.json')
-  const journal = JSON.parse(readFileSync(journalPath, 'utf8'))
-  journal.entries = journal.entries.slice(0, 1)
-  writeFileSync(journalPath, JSON.stringify(journal))
-  await migrateDatabase(databasePath, legacyMigrations)
+  await migrateDatabase(databasePath, legacyMigrationsThrough(1))
 
   const seed = campaignFixture()
   const turn = randomUUID()
@@ -261,7 +265,11 @@ it('upgrades a version-0000 save with a committed action and never invents histo
     expect((await app.inject({ url })).json()).toMatchObject({
       scene: scene1,
       gameTick: 3,
+      status: 'unsupported',
     })
+    expect(
+      (await app.inject({ url: '/api/campaigns' })).json().campaigns,
+    ).toEqual([expect.objectContaining({ id: seed.id, status: 'unsupported' })])
     expect((await app.inject({ url: `${url}/journal` })).json().scenes).toEqual(
       [scene0, scene1],
     )
@@ -294,6 +302,99 @@ it('upgrades a version-0000 save with a committed action and never invents histo
     })
   } finally {
     await app.close()
+  }
+})
+
+it('preserves legacy failure buckets on upgrade and rejects inconsistent new failure details', async () => {
+  await migrateDatabase(databasePath, legacyMigrationsThrough(2))
+  const seed = campaignFixture()
+  const attempts = [
+    {
+      reason: 'rejected',
+      code: 'action_rejected',
+      retryable: false,
+      key: randomUUID(),
+    },
+    {
+      reason: 'temporary',
+      code: 'temporary',
+      retryable: true,
+      key: randomUUID(),
+    },
+    {
+      reason: 'interrupted',
+      code: 'interrupted',
+      retryable: true,
+      key: randomUUID(),
+    },
+  ]
+  const byKey = {
+    expectedWorldVersion: 0,
+    action: { type: 'freeText' as const, text: 'Old request' },
+  }
+  const hash = createHash('sha256').update(JSON.stringify(byKey)).digest('hex')
+  const old = new Database(databasePath)
+  try {
+    old.pragma('foreign_keys = ON')
+    old
+      .prepare(
+        'INSERT INTO campaigns (id, settings_json, visual_passport_json, created_at, updated_at) VALUES (?, ?, ?, 1, 1)',
+      )
+      .run(
+        seed.id,
+        JSON.stringify(seed.settings),
+        JSON.stringify(seed.visualPassport),
+      )
+    const insert = old.prepare(`INSERT INTO turns
+      (campaign_id, id, idempotency_key, request_hash, expected_version, status, attempt_no, failure_code, created_at, updated_at)
+      VALUES (?, ?, ?, ?, 0, 'failed', 1, ?, 1, 2)`)
+    for (const { key, reason } of attempts)
+      insert.run(seed.id, randomUUID(), key, hash, reason)
+  } finally {
+    old.close()
+  }
+  expect(await migrateDatabase(databasePath)).toBeDefined()
+  const upgraded = new Database(databasePath)
+  try {
+    expect(
+      upgraded.prepare('SELECT failure_detail FROM turns').pluck().all(),
+    ).toEqual([null, null, null])
+    expect(() =>
+      upgraded
+        .prepare(
+          "UPDATE turns SET failure_detail = 'turn_limit' WHERE failure_code = 'temporary'",
+        )
+        .run(),
+    ).toThrow('CHECK constraint failed')
+    expect(upgraded.pragma('foreign_key_check')).toEqual([])
+  } finally {
+    upgraded.close()
+  }
+  const storage = openCampaignStorage(databasePath)
+  try {
+    for (const { key, reason, code, retryable } of attempts) {
+      expect(storage.loadTurnStatus(seed.id, key)).toEqual({
+        status: 'failed',
+        reason,
+        error: { code, retryable },
+      })
+    }
+    expect(
+      storage.reserveTurn(
+        seed.id,
+        { ...byKey, idempotencyKey: attempts[0].key },
+        1000,
+      ),
+    ).toEqual({ status: 'failed', reason: 'rejected' })
+    expect(
+      storage.reserveTurn(
+        seed.id,
+        { ...byKey, idempotencyKey: attempts[1].key },
+        1000,
+      ),
+    ).toMatchObject({ status: 'reserved', attempt: { attemptNo: 2 } })
+  } finally {
+    storage.close()
   }
 })
 

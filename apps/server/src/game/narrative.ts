@@ -1,3 +1,7 @@
+import {
+  MAX_SCENE_BLOCKS,
+  MAX_SCENE_TEXT_LENGTH,
+} from '@infinite-worlds/contracts'
 import { z } from 'zod'
 import { actionPlanSchema, type Command } from './action-plan.ts'
 import { GameError } from './game-error.ts'
@@ -23,6 +27,13 @@ type NarrationInput = {
     templates: { id: string; text: string }[]
   }[]
 }
+type BlockReference =
+  { type: 'dialogue'; npcId: string } | { type: 'clue'; factId: string }
+type NarrationPlan = {
+  outcomes: (NarrationInput['outcomes'][number] & {
+    reference?: BlockReference
+  })[]
+}
 
 export interface NarrativeProvider {
   interpret(
@@ -40,7 +51,7 @@ export function parseIntent(result: unknown) {
   return validated.data.plan
 }
 
-export function narrationInput(outcomes: readonly Outcome[]): NarrationInput {
+export function narrationInput(outcomes: readonly Outcome[]): NarrationPlan {
   return {
     outcomes: outcomes.flatMap((outcome) => {
       if (outcome.visibility === 'private') return []
@@ -62,20 +73,37 @@ export function narrationInput(outcomes: readonly Outcome[]): NarrationInput {
         npcDied: `Вы наблюдаете гибель персонажа «${detail}».`,
         skipped: 'Зависимое действие пропущено.',
       }[outcome.kind]
+      let reference: BlockReference | undefined
+      if (outcome.kind === 'dialogue')
+        reference = { type: 'dialogue', npcId: outcome.npcId }
+      if (outcome.kind === 'clue')
+        reference = { type: 'clue', factId: outcome.factId }
       return [
         {
           id: outcome.id,
           required: outcome.visibility === 'required',
           templates: [{ id: stableId(outcome.id, 'standard'), text: wording }],
+          reference,
         },
       ]
     }),
   }
 }
 
+export function providerNarrationInput(plan: NarrationPlan): NarrationInput {
+  return {
+    outcomes: plan.outcomes.map(({ id, required, templates }) => ({
+      id,
+      required,
+      templates: structuredClone(templates),
+    })),
+  }
+}
+
 export function narrationBlocks(
-  input: NarrationInput,
+  input: NarrationPlan,
   result: unknown,
+  reservedBlocks = 0,
 ): SceneDraft['blocks'] {
   const parsed = narrationDraft.safeParse(result)
   if (!parsed.success) throw new GameError('invalid_provider_response')
@@ -92,22 +120,41 @@ export function narrationBlocks(
     lastIndex = index
   }
 
-  const blocks: SceneDraft['blocks'] = []
-  let chunk = ''
-  for (const outcome of input.outcomes) {
-    const line =
-      selections.get(outcome.id) ??
-      (outcome.required ? outcome.templates[0]?.text : undefined)
-    if (!line) continue
-    if (line.length > 8000) throw new GameError('turn_limit')
-    if (chunk.length + line.length + 1 > 8000) {
-      blocks.push({ type: 'description', text: chunk })
-      chunk = ''
+  function assemble(includeOptional: boolean) {
+    const blocks: SceneDraft['blocks'] = []
+    for (const { id, required, templates, reference } of input.outcomes) {
+      if (!required && !includeOptional) continue
+      const line =
+        selections.get(id) ?? (required ? templates[0].text : undefined)
+      if (!line) continue
+      if (reference?.type === 'clue') {
+        blocks.push(reference)
+        continue
+      }
+      if (line.length > MAX_SCENE_TEXT_LENGTH) throw new GameError('turn_limit')
+      if (reference?.type === 'dialogue') {
+        blocks.push({ ...reference, text: line })
+        continue
+      }
+      const previous = blocks.at(-1)
+      if (
+        previous?.type === 'description' &&
+        previous.text.length + line.length + 1 <= MAX_SCENE_TEXT_LENGTH
+      ) {
+        previous.text += '\n' + line
+      } else {
+        blocks.push({ type: 'description', text: line })
+      }
     }
-    chunk += chunk ? '\n' + line : line
+    return blocks
   }
-  if (chunk) blocks.push({ type: 'description', text: chunk })
-  return blocks
+
+  const capacity = MAX_SCENE_BLOCKS - reservedBlocks
+  const chosenBlocks = assemble(true)
+  if (chosenBlocks.length <= capacity) return chosenBlocks
+  const requiredBlocks = assemble(false)
+  if (requiredBlocks.length > capacity) throw new GameError('turn_limit')
+  return requiredBlocks
 }
 
 function normalize(text: string) {

@@ -148,7 +148,7 @@ it('keeps mandatory narration when the provider omits it and rejects wrong, dupl
   const lines = Array.from({ length: 16 }, (_, index) => ({
     id: stableId('outcome', index),
     visibility: 'required' as const,
-    kind: 'clue' as const,
+    kind: 'assigned' as const,
     detail: `Mandatory ${index}`,
   }))
   const privateId = randomUUID()
@@ -173,6 +173,36 @@ it('keeps mandatory narration when the provider omits it and rejects wrong, dupl
     expect(() => narrationBlocks(input, { lines: invalid })).toThrow(
       'invalid_provider_response',
     )
+})
+
+it('reserves the location block and keeps every required structured clue in order', () => {
+  const clues = Array.from({ length: 39 }, (_, index) => ({
+    id: stableId('test outcome', index),
+    kind: 'clue' as const,
+    visibility: 'required' as const,
+    detail: `Clue ${index}`,
+    factId: stableId('test fact', index),
+  }))
+  const omitted = {
+    id: randomUUID(),
+    kind: 'waited' as const,
+    visibility: 'optional' as const,
+  }
+  const plan = narrationInput([omitted, ...clues])
+  const first = plan.outcomes[0]
+  const selection = {
+    lines: [{ outcomeId: first.id, templateId: first.templates[0].id }],
+  }
+  expect(narrationBlocks(plan, selection, 1)).toEqual(
+    clues.map(({ factId }) => ({ type: 'clue', factId })),
+  )
+  const overflow = narrationInput([
+    ...clues,
+    { ...clues[0], id: randomUUID(), factId: randomUUID() },
+  ])
+  expect(() => narrationBlocks(overflow, { lines: [] }, 1)).toThrow(
+    'turn_limit',
+  )
 })
 
 it('rejects event overflow without mutating the input world', () => {

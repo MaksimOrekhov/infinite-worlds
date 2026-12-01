@@ -14,6 +14,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { buildApp } from '../src/app.ts'
 import { mockNarrative } from '../src/game/narrative.ts'
 import { stableId } from '../src/game/model.ts'
+import { openCampaignStorage } from '../src/storage/campaign-storage.ts'
 import { migrateDatabase } from '../src/storage/database.ts'
 
 let directory: string
@@ -447,8 +448,301 @@ it('shuts down cleanly with an outstanding provider call and resumes the turn af
   const pending = command(opening.id, 0, 'подожди 1', key)
   await started.promise
   await app.close()
-  expect((await pending).statusCode).toBe(503)
+  const interrupted = await pending
+  expect(interrupted.statusCode).toBe(503)
+  expect(interrupted.json()).toEqual({ code: 'interrupted', retryable: true })
   app = buildApp({ LOG_LEVEL: 'silent' }, { databasePath })
   expect(await read(opening.id)).toEqual(opening)
+  expect(await statusOf(opening.id, key)).toEqual({
+    status: 'failed',
+    reason: 'interrupted',
+    error: { code: 'interrupted', retryable: true },
+  })
   expect((await command(opening.id, 0, 'подожди 1', key)).statusCode).toBe(200)
+})
+
+async function statusOf(id: string, key: string) {
+  const response = await app.inject({
+    url: `/api/campaigns/${id}/turns/${key}`,
+  })
+  expect(response.statusCode).toBe(200)
+  return turnStatusSchema.parse(response.json())
+}
+
+function storedAttempt(id: string, key: string) {
+  const db = new Database(databasePath, { readonly: true })
+  try {
+    return db
+      .prepare(
+        'select status, attempt_no, failure_code, failure_detail from turns where campaign_id = ? and idempotency_key = ?',
+      )
+      .get(id, key)
+  } finally {
+    db.close()
+  }
+}
+
+it.each([
+  {
+    code: 'turn_limit',
+    text: 'подожди 60 затем подожди 60 затем подожди 1',
+    calls: 1,
+  },
+  { code: 'unsupported_campaign', text: 'подожди 1', calls: 0 },
+  { code: 'action_rejected', text: 'несуществующая команда', calls: 1 },
+])(
+  'persists and replays $code across restart without starting another attempt',
+  async ({ code, text, calls }) => {
+    await app.close()
+    const provider = {
+      interpret: vi.fn(mockNarrative.interpret),
+      narrate: vi.fn(mockNarrative.narrate),
+    }
+    const restart = () =>
+      buildApp({ LOG_LEVEL: 'silent' }, { databasePath, provider })
+    app = restart()
+    const { id } = await create()
+    if (code === 'unsupported_campaign') {
+      const db = new Database(databasePath)
+      try {
+        db.prepare(
+          "UPDATE campaigns SET settings_json = json_set(settings_json, '$.scenario.version', 42) WHERE id = ?",
+        ).run(id)
+      } finally {
+        db.close()
+      }
+      expect((await read(id)).status).toBe('unsupported')
+    }
+    const key = randomUUID()
+    const error = { code, retryable: false }
+    const failed = { status: 'failed', reason: 'rejected', error }
+    const first = await command(id, 0, text, key)
+    expect(first.statusCode).toBe(422)
+    expect(first.json()).toEqual(error)
+    expect(await statusOf(id, key)).toEqual(failed)
+    expect(storedAttempt(id, key)).toEqual({
+      status: 'failed',
+      attempt_no: 1,
+      failure_code: 'rejected',
+      failure_detail: code,
+    })
+    await app.close()
+    app = restart()
+    expect(await statusOf(id, key)).toEqual(failed)
+    const replay = await command(id, 0, text, key)
+    expect(replay.statusCode).toBe(422)
+    expect(replay.json()).toEqual(error)
+    expect((await command(id, 0, text + '!', key)).statusCode).toBe(409)
+    expect(provider.interpret).toHaveBeenCalledTimes(calls)
+    expect(provider.narrate).not.toHaveBeenCalled()
+    expect(storedAttempt(id, key)).toEqual({
+      status: 'failed',
+      attempt_no: 1,
+      failure_code: 'rejected',
+      failure_detail: code,
+    })
+    expect((await read(id)).scene.worldVersion).toBe(0)
+  },
+)
+
+it.each([
+  { code: 'invalid_provider_response', httpStatus: 502 },
+  { code: 'temporary', httpStatus: 503 },
+])(
+  'preserves $code and allows a new attempt after restart',
+  async ({ code, httpStatus }) => {
+    await app.close()
+    const provider = {
+      interpret: vi.fn(mockNarrative.interpret),
+      narrate: vi.fn(mockNarrative.narrate),
+    }
+    if (code === 'invalid_provider_response')
+      provider.narrate.mockResolvedValueOnce({ secret: 'private draft' })
+    else
+      provider.interpret.mockRejectedValueOnce(
+        new Error('private technical details'),
+      )
+    const restart = () =>
+      buildApp({ LOG_LEVEL: 'silent' }, { databasePath, provider })
+    app = restart()
+    const { id } = await create()
+    const key = randomUUID()
+    const first = await command(id, 0, 'подожди 1', key)
+    const error = { code, retryable: true }
+    const failed = { status: 'failed', reason: 'temporary', error }
+    expect(first.statusCode).toBe(httpStatus)
+    expect(first.json()).toEqual(error)
+    expect(await statusOf(id, key)).toEqual(failed)
+    await app.close()
+    app = restart()
+    expect(await statusOf(id, key)).toEqual(failed)
+    expect((await read(id)).gameTick).toBe(0)
+    expect(storedAttempt(id, key)).toMatchObject({
+      attempt_no: 1,
+      failure_detail: code,
+    })
+    const retry = await command(id, 0, 'подожди 1', key)
+    expect(retry.statusCode, retry.body).toBe(200)
+    expect(await statusOf(id, key)).toEqual(retry.json())
+    expect(storedAttempt(id, key)).toMatchObject({
+      attempt_no: 2,
+      failure_code: null,
+      failure_detail: null,
+    })
+    expect((await read(id)).gameTick).toBe(1)
+    expect(provider.interpret).toHaveBeenCalledTimes(2)
+  },
+)
+
+it('projects an expired lease as interrupted on GET and only recovers it when reserving', async () => {
+  const { id } = await create()
+  await app.close()
+  const key = randomUUID()
+  const storage = openCampaignStorage(databasePath, () => 1_000)
+  try {
+    expect(
+      storage.reserveTurn(
+        id,
+        {
+          idempotencyKey: key,
+          expectedWorldVersion: 0,
+          action: { type: 'freeText', text: 'подожди 1' },
+        },
+        100,
+      ),
+    ).toMatchObject({ status: 'reserved' })
+  } finally {
+    storage.close()
+  }
+  const interpret = vi.fn(mockNarrative.interpret)
+  app = buildApp(
+    { LOG_LEVEL: 'silent' },
+    {
+      databasePath,
+      clock: () => 1_100,
+      provider: { ...mockNarrative, interpret },
+    },
+  )
+  expect(await statusOf(id, key)).toEqual({
+    status: 'failed',
+    reason: 'interrupted',
+    error: { code: 'interrupted', retryable: true },
+  })
+  expect(storedAttempt(id, key)).toEqual({
+    status: 'pending',
+    attempt_no: 1,
+    failure_code: null,
+    failure_detail: null,
+  })
+  expect(interpret).not.toHaveBeenCalled()
+  expect((await command(id, 0, 'подожди 1', key)).statusCode).toBe(200)
+  expect(storedAttempt(id, key)).toMatchObject({
+    status: 'committed',
+    attempt_no: 2,
+  })
+})
+
+it('uses typed location, dialogue and clue blocks when the narrator omits every public outcome', async () => {
+  await app.close()
+  const narrate = vi.fn(mockNarrative.narrate).mockResolvedValue({ lines: [] })
+  app = buildApp(
+    { LOG_LEVEL: 'silent' },
+    { databasePath, provider: { ...mockNarrative, narrate } },
+  )
+  const { id } = await create()
+  const scene = await play(
+    id,
+    0,
+    'перейди мостик затем поговори Лада о допуск затем если получилось перейди архив',
+  )
+  expect(scene.blocks).toEqual([
+    { type: 'location', name: 'архив' },
+    { type: 'description', text: 'Вы прибыли в локацию «мостик».' },
+    {
+      type: 'dialogue',
+      speaker: 'Лада',
+      text: 'Я разрешаю осмотреть архив. Начните с отмеченной записи.',
+    },
+    { type: 'clue', text: 'Лада разрешила войти в архив.' },
+    { type: 'description', text: 'Вы прибыли в локацию «архив».' },
+  ])
+  expect((await read(id)).knowledge).toEqual([
+    { text: 'Лада разрешила войти в архив.' },
+  ])
+  expect(JSON.stringify(narrate.mock.calls[0][0])).not.toMatch(
+    /npcId|factId|телеметрия перенесена|Внутренний маркер/iu,
+  )
+  const journal = await app.inject({
+    url: `/api/campaigns/${id}/journal?afterVersion=0`,
+  })
+  expect(publicJournalSchema.parse(journal.json()).scenes).toEqual([scene])
+})
+
+it.each([
+  {
+    scenarioKey: 'southern-range' as const,
+    role: 'дежурный следователь',
+    situation: 'пропала телеметрия',
+    goal: 'нужно выяснить',
+  },
+  {
+    scenarioKey: 'municipal-archive' as const,
+    role: 'сотрудник муниципального архива',
+    situation: 'в каталоге её нет',
+    goal: 'Найдите опись',
+  },
+])(
+  'introduces the role, problem and goal in $scenarioKey without giving away the solution',
+  async ({ scenarioKey, role, situation, goal }) => {
+    const opening = await create(scenarioKey)
+    expect(opening).toMatchObject({
+      status: 'active',
+      gameTick: 0,
+      knowledge: [],
+      scene: { worldVersion: 0 },
+    })
+    const [place, explanation] = opening.scene.blocks
+    expect(place.type).toBe('location')
+    expect(explanation.type).toBe('description')
+    const intro = JSON.stringify(explanation)
+    for (const detail of [role, situation, goal])
+      expect(intro).toContain(detail)
+    expect(intro).not.toMatch(/Искомая опись подшита|Телеметрия перенесена/u)
+  },
+)
+
+it('marks a campaign complete at the end of a compound turn and keeps its confirmed replay', async () => {
+  await app.close()
+  const interpret = vi.fn(mockNarrative.interpret)
+  app = buildApp(
+    { LOG_LEVEL: 'silent' },
+    { databasePath, provider: { ...mockNarrative, interpret } },
+  )
+  const { id } = await create('municipal-archive')
+  await play(id, 0, 'перейди читальный зал')
+  await play(id, 1, 'осмотри читальный зал')
+  const before = await read(id)
+  expect(before.status).toBe('active')
+  const key = randomUUID()
+  const text = 'проверь копия описи затем если получилось подожди 2'
+  const confirmed = await command(id, 2, text, key)
+  expect(confirmed.statusCode, confirmed.body).toBe(200)
+  const complete = await read(id)
+  expect(complete).toMatchObject({
+    status: 'completed',
+    gameTick: before.gameTick + 3,
+    scene: { worldVersion: 3 },
+  })
+  const list = campaignListSchema.parse(
+    (await app.inject({ url: '/api/campaigns' })).json(),
+  )
+  expect(list.campaigns).toEqual([
+    expect.objectContaining({ id, status: 'completed', worldVersion: 3 }),
+  ])
+  expect((await command(id, 2, text, key)).json()).toEqual(confirmed.json())
+  const next = await command(id, 3, 'подожди 1')
+  expect(next.statusCode).toBe(422)
+  expect(next.json()).toEqual({ code: 'action_rejected', retryable: false })
+  expect(interpret).toHaveBeenCalledTimes(3)
+  expect(await read(id)).toEqual(complete)
 })

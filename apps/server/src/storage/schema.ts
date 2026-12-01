@@ -100,6 +100,7 @@ export const turns = sqliteTable(
     failureCode: text('failure_code', {
       enum: ['interrupted', 'temporary', 'rejected'],
     }),
+    failureDetail: text('failure_detail'),
     createdAt: integer('created_at').notNull(),
     updatedAt: integer('updated_at').notNull(),
   },

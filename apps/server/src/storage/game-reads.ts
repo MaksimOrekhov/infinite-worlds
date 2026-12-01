@@ -2,14 +2,48 @@ import {
   campaignListSchema,
   campaignViewSchema,
   publicJournalSchema,
+  type CampaignStatus,
 } from '@infinite-worlds/contracts'
 import { and, desc, eq, gt, isNotNull } from 'drizzle-orm'
 import { type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3'
+import { z } from 'zod'
+import { findScenario } from '../game/fixtures.ts'
+import { conflictResolved } from '../game/rules.ts'
 import { campaignSettingsSchema } from './contracts.ts'
 import { readPublicCampaign } from './projection.ts'
-import { assignments, campaigns, locations, npcs, scenes } from './schema.ts'
+import {
+  assignments,
+  campaigns,
+  locations,
+  npcs,
+  playerKnowledge,
+  scenes,
+} from './schema.ts'
 
 type Reader = Pick<BetterSQLite3Database, 'select'>
+
+function readStatus(
+  db: Reader,
+  campaignId: string,
+  settings: z.infer<typeof campaignSettingsSchema>,
+): CampaignStatus {
+  const pinned = settings.scenario
+  const scenario = pinned && findScenario(pinned.key, pinned.version)
+  if (!scenario) return 'unsupported'
+  const knowledge = db
+    .select({ factId: playerKnowledge.factId })
+    .from(playerKnowledge)
+    .where(
+      and(
+        eq(playerKnowledge.campaignId, campaignId),
+        eq(playerKnowledge.factId, scenario.seed.storyBible.mysteryFactId),
+      ),
+    )
+    .all()
+  return conflictResolved({ playerKnowledge: knowledge }, scenario)
+    ? 'completed'
+    : 'active'
+}
 
 export function readCampaignList(db: Reader, offset: number, limit: number) {
   const rows = db
@@ -26,13 +60,17 @@ export function readCampaignList(db: Reader, offset: number, limit: number) {
     .offset(offset)
     .all()
   return campaignListSchema.parse({
-    campaigns: rows.slice(0, limit).map((row) => ({
-      id: row.id,
-      title: campaignSettingsSchema.parse(row.settings).title,
-      worldVersion: row.worldVersion,
-      updatedAt: row.updatedAt,
-      visualPassport: row.visualPassport,
-    })),
+    campaigns: rows.slice(0, limit).map((row) => {
+      const settings = campaignSettingsSchema.parse(row.settings)
+      return {
+        id: row.id,
+        title: settings.title,
+        worldVersion: row.worldVersion,
+        updatedAt: row.updatedAt,
+        visualPassport: row.visualPassport,
+        status: readStatus(db, row.id, settings),
+      }
+    }),
     nextOffset: rows.length > limit ? offset + limit : null,
   })
 }
@@ -86,9 +124,11 @@ export function readCampaignView(db: Reader, id: string) {
     )
     .orderBy(assignments.originEventSeq, assignments.id)
     .all()
+  const settings = campaignSettingsSchema.parse(head.settings)
   return campaignViewSchema.parse({
     id: campaign.id,
-    title: campaignSettingsSchema.parse(head.settings).title,
+    title: settings.title,
+    status: readStatus(db, id, settings),
     scene: campaign.scene,
     visualPassport: campaign.visualPassport,
     knowledge: campaign.knowledge,

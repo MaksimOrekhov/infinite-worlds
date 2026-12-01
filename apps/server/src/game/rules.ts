@@ -2,7 +2,9 @@ import { type ActionPlan, type Command } from './action-plan.ts'
 import { GameError } from './game-error.ts'
 import { type GameWorld, type Scenario, stableId } from './model.ts'
 
-function knownByPlayer(world: GameWorld, id: string) {
+type PlayerKnowledge = { playerKnowledge: readonly { factId: string }[] }
+
+function knownByPlayer(world: PlayerKnowledge, id: string) {
   return world.playerKnowledge.some((fact) => fact.factId === id)
 }
 
@@ -125,7 +127,7 @@ export function mayExecute(
   }
 }
 
-export function conflictResolved(world: GameWorld, scenario: Scenario) {
+export function conflictResolved(world: PlayerKnowledge, scenario: Scenario) {
   return knownByPlayer(world, scenario.seed.storyBible.mysteryFactId)
 }
 

@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import {
+  failedTurn,
   publicSceneSchema,
   type ScenarioKey,
+  type TurnFailureCode,
   type TurnRequest,
   type TurnStatus,
 } from '@infinite-worlds/contracts'
@@ -20,10 +22,11 @@ import {
   narrationBlocks,
   narrationInput,
   parseIntent,
+  providerNarrationInput,
   type NarrativeProvider,
 } from './narrative.ts'
 import { resolveTurn } from './resolve-turn.ts'
-import { sceneChoices, visibleTargets } from './rules.ts'
+import { conflictResolved, sceneChoices, visibleTargets } from './rules.ts'
 
 type Settings = {
   provider?: NarrativeProvider
@@ -75,6 +78,7 @@ export function createTurnService(
           title: seed.settings.title,
           blocks: [
             { type: 'location' as const, locationId: seed.playerLocationId },
+            { type: 'description' as const, text: scenario.introduction },
           ],
           choices: [],
         },
@@ -104,6 +108,9 @@ export function createTurnService(
         request,
         settings.leaseMs ?? 15_000,
       )
+      if (reservation.status === 'failed') {
+        return failedTurn(reservation.code ?? 'action_rejected')
+      }
       if (reservation.status !== 'reserved') return reservation
 
       const { attempt } = reservation
@@ -131,6 +138,8 @@ export function createTurnService(
         const scenario = game && findScenario(game.key, game.version)
         if (!scenario) throw new GameError('unsupported_campaign')
         const world: GameWorld = snapshot
+        if (conflictResolved(world, scenario))
+          throw new GameError('action_rejected')
         const action = request.action
         let plan
         if (action.type === 'choose') {
@@ -164,12 +173,17 @@ export function createTurnService(
         checkDeadline()
         const result = resolveTurn(world, scenario, plan, attempt.turnId)
         const narrative = narrationInput(result.outcomes)
+        const narrationRequest = providerNarrationInput(narrative)
+        const locationId = result.world.campaign.playerLocationId
         checkDeadline()
         const blocks = narrationBlocks(
           narrative,
-          await stopWaiting(() => provider.narrate(narrative, signal), signal),
+          await stopWaiting(
+            () => provider.narrate(narrationRequest, signal),
+            signal,
+          ),
+          locationId ? 1 : 0,
         )
-        const locationId = result.world.campaign.playerLocationId
         if (locationId) blocks.unshift({ type: 'location', locationId })
         const { choices, choicePlans } = sceneChoices(result.world, scenario)
         const scene: SceneDraft = {
@@ -194,33 +208,33 @@ export function createTurnService(
           ),
         }
       } catch (error) {
-        try {
-          storage.failTurn(
-            attempt,
-            error instanceof GameError && error.code === 'action_rejected'
-              ? 'rejected'
-              : 'temporary',
-          )
-        } catch (failure) {
-          if (
-            !(failure instanceof StorageError) ||
-            !['attempt_inactive', 'version_conflict', 'busy'].includes(
-              failure.code,
-            )
-          ) {
-            throw failure
-          }
-        }
+        if (clock() >= reservation.leaseUntil) return failedTurn('interrupted')
         if (
           error instanceof StorageError &&
-          error.code === 'attempt_inactive' &&
-          clock() >= expiresAt
+          (error.code === 'version_conflict' ||
+            (error.code === 'attempt_inactive' && clock() < expiresAt))
         ) {
-          throw new GameError('temporary')
+          throw error
         }
-        throw error instanceof GameError || error instanceof StorageError
-          ? error
-          : new GameError('temporary')
+        let code: TurnFailureCode = 'temporary'
+        if (shutdown.signal.aborted) code = 'interrupted'
+        else if (!signal.aborted && clock() < expiresAt) {
+          if (error instanceof GameError) code = error.code
+          else if (error instanceof StorageError) code = 'storage_unavailable'
+        }
+        try {
+          storage.failTurn(attempt, code)
+        } catch (failure) {
+          if (
+            failure instanceof StorageError &&
+            failure.code === 'attempt_inactive' &&
+            clock() >= reservation.leaseUntil
+          ) {
+            return failedTurn('interrupted')
+          }
+          throw failure
+        }
+        return failedTurn(code)
       } finally {
         clearTimeout(timeout)
         resolve()

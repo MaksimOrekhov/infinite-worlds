@@ -10,6 +10,7 @@ export function stableId(namespace: string, key: string | number) {
 
 export type Scenario = {
   seed: Omit<CampaignSeed, 'id' | 'scene' | 'choicePlans'>
+  introduction: string
   routes: readonly { from: string; to: string; requires?: string }[]
   inspections: readonly {
     locationId: string

@@ -5,6 +5,7 @@ import {
   campaignListQuerySchema,
   createCampaignRequestSchema,
   journalQuerySchema,
+  turnFailurePolicy,
   turnRequestSchema,
   turnStatusParamsSchema,
   turnStatusSchema,
@@ -39,16 +40,8 @@ function safeError(code: CampaignError['code'], retryable = false) {
 function publicError(error: unknown): [number, CampaignError] {
   if (error instanceof ZodError) return [400, safeError('invalid_input')]
   if (error instanceof GameError) {
-    switch (error.code) {
-      case 'action_rejected':
-      case 'unsupported_campaign':
-      case 'turn_limit':
-        return [422, safeError(error.code)]
-      case 'invalid_provider_response':
-        return [502, safeError(error.code, true)]
-      case 'temporary':
-        return [503, safeError(error.code, true)]
-    }
+    const { httpStatus, retryable } = turnFailurePolicy[error.code]
+    return [httpStatus, safeError(error.code, retryable)]
   }
   if (error instanceof StorageError) {
     switch (error.code) {
@@ -155,7 +148,9 @@ export function registerCampaignRoutes(
           .send(result)
       }
       if (result.status === 'failed') {
-        return reply.code(422).send(safeError('action_rejected'))
+        return reply
+          .code(turnFailurePolicy[result.error.code].httpStatus)
+          .send(result.error)
       }
       return result
     })
