@@ -27,7 +27,7 @@ jobs:
           - os: macos-15-intel
             platform: darwin
             arch: x64
-          - os: macos-26
+          - os: xcode-27
             platform: darwin
             arch: arm64
 
