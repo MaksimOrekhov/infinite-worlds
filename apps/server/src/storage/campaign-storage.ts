@@ -493,7 +493,8 @@ export function openCampaignStorage(
               throw new StorageError('version_conflict')
             }
 
-            let seq = currentEventSeq(tx, campaignId)
+            const previousEventSeq = currentEventSeq(tx, campaignId)
+            let seq = previousEventSeq
             for (const event of commit.events) {
               seq = nonnegative.parse(seq + 1)
               tx.insert(worldEvents)
@@ -506,8 +507,9 @@ export function openCampaignStorage(
                 })
                 .run()
             }
+            const turnEvents = { first: previousEventSeq + 1, last: seq }
             for (const change of commit.changes) {
-              applyChange(tx, campaignId, change)
+              applyChange(tx, campaignId, change, turnEvents)
             }
             const scene = projectScene(
               tx,

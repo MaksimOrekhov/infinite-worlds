@@ -9,7 +9,13 @@ import {
 import Database from 'better-sqlite3'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { openCampaignStorage } from '../src/storage/campaign-storage.ts'
+import {
+  type CampaignSeed,
+  type SceneDraft,
+  type WorldChange,
+} from '../src/storage/contracts.ts'
 import { migrateDatabase } from '../src/storage/database.ts'
+import { StorageError } from '../src/storage/errors.ts'
 import { campaignFixture, commitFixture, secret } from './campaign-fixture.ts'
 
 type Store = ReturnType<typeof openCampaignStorage>
@@ -58,6 +64,23 @@ function raw<T>(use: (db: Database.Database) => T) {
   } finally {
     db.close()
   }
+}
+
+function expectInvalidScene(action: () => unknown, referenceId: string) {
+  let caught: unknown
+  try {
+    action()
+  } catch (error) {
+    caught = error
+  }
+  expect(caught).toBeInstanceOf(StorageError)
+  expect(caught).toMatchObject({
+    code: 'invalid_input',
+    message: 'invalid_input',
+  })
+  expect(caught).not.toHaveProperty('cause')
+  expect(JSON.stringify(caught)).not.toContain(referenceId)
+  expect(JSON.stringify(caught)).not.toContain(secret)
 }
 
 describe('campaign persistence', () => {
@@ -167,6 +190,143 @@ describe('campaign persistence', () => {
     ])
     expect(storage.readJournal(second.id)).toEqual([])
   })
+
+  it.each([
+    'fact.establish',
+    'npc.learnFact',
+    'player.learnFact',
+    'assignment.create',
+    'assignment.resolve',
+  ] as const)(
+    'registers %s only against an event written by its own turn',
+    (type) => {
+      const seed = campaignFixture()
+      storage.createCampaign(seed)
+      const guide = seed.npcs[0].id
+      const assignmentId = randomUUID()
+      const newAssignmentId = randomUUID()
+      const newFactId = randomUUID()
+      const first = commitFixture('Previous turn', 1)
+      first.changes.push({
+        type: 'assignment.create',
+        id: assignmentId,
+        npcId: guide,
+        summary: 'Collect a document',
+        dueTick: 2,
+        originEventSeq: 1,
+      })
+      storage.commitTurn(reserve(seed.id, request()), first)
+
+      const action = request(1)
+      const attempt = reserve(seed.id, action)
+      const worldBefore = peer.loadWorld(seed.id)
+      const publicBefore = peer.loadPublicCampaign(seed.id)
+      const journalBefore = peer.readJournal(seed.id)
+      const second = commitFixture('Current turn', 2)
+      second.events[0].causeEventSeq = 1
+      second.events.push({
+        type: 'action.followed',
+        payload: {},
+        causeEventSeq: 2,
+      })
+      const changeAt = (eventSeq: number): WorldChange =>
+        (
+          ({
+            'fact.establish': {
+              type: 'fact.establish',
+              fact: { id: newFactId, statement: 'A new fact' },
+              eventSeq,
+            },
+            'npc.learnFact': {
+              type: 'npc.learnFact',
+              npcId: guide,
+              factId: seed.facts[0].id,
+              eventSeq,
+            },
+            'player.learnFact': {
+              type: 'player.learnFact',
+              factId: seed.facts[1].id,
+              disclosedText: 'A verified clue',
+              eventSeq,
+            },
+            'assignment.create': {
+              type: 'assignment.create',
+              id: newAssignmentId,
+              npcId: guide,
+              summary: 'Return the document',
+              dueTick: 3,
+              originEventSeq: eventSeq,
+            },
+            'assignment.resolve': {
+              type: 'assignment.resolve',
+              id: assignmentId,
+              status: 'completed',
+              resolvedEventSeq: eventSeq,
+            },
+          }) satisfies Record<typeof type, WorldChange>
+        )[type]
+
+      // Sequence 1 exists in the previous turn. Sequence 4 does not exist.
+      for (const invalidSeq of [1, 4]) {
+        expect(() =>
+          storage.commitTurn(attempt, {
+            ...second,
+            changes: [
+              { type: 'npc.setStatus', npcId: guide, status: 'dead' },
+              changeAt(invalidSeq),
+            ],
+          }),
+        ).toThrow(/^invalid_change$/)
+        expect(peer.loadWorld(seed.id)).toEqual(worldBefore)
+        expect(peer.loadPublicCampaign(seed.id)).toEqual(publicBefore)
+        expect(peer.readJournal(seed.id)).toEqual(journalBefore)
+        expect(peer.reserveTurn(seed.id, action, 100)).toEqual({
+          status: 'pending',
+        })
+      }
+
+      const eventSeq = type === 'fact.establish' ? 2 : 3
+      expect(
+        storage.commitTurn(attempt, {
+          ...second,
+          changes: [changeAt(eventSeq)],
+        }).worldVersion,
+      ).toBe(2)
+      expect(
+        peer
+          .readJournal(seed.id)
+          .map(({ seq, causeEventSeq }) => [seq, causeEventSeq]),
+      ).toEqual([
+        [1, null],
+        [2, 1],
+        [3, 2],
+      ])
+      const world = peer.loadWorld(seed.id)
+      const applied = {
+        'fact.establish': world?.facts.some(
+          (row) => row.id === newFactId && row.establishedEventSeq === eventSeq,
+        ),
+        'npc.learnFact': world?.npcKnowledge.some(
+          (row) =>
+            row.npcId === guide &&
+            row.factId === seed.facts[0].id &&
+            row.learnedEventSeq === eventSeq,
+        ),
+        'player.learnFact': world?.playerKnowledge.some(
+          (row) =>
+            row.factId === seed.facts[1].id && row.learnedEventSeq === eventSeq,
+        ),
+        'assignment.create': world?.assignments.some(
+          (row) =>
+            row.id === newAssignmentId && row.originEventSeq === eventSeq,
+        ),
+        'assignment.resolve': world?.assignments.some(
+          (row) => row.id === assignmentId && row.resolvedEventSeq === eventSeq,
+        ),
+      }
+      expect(applied[type]).toBe(true)
+    },
+  )
 
   it('enforces immutable canon, scenes, journal and consistent turn and scene fields in SQL', () => {
     const seed = campaignFixture()
@@ -293,6 +453,67 @@ describe('campaign persistence', () => {
       /^invalid_input$/,
     )
   })
+
+  it.each(['dialogue', 'location', 'clue'] as const)(
+    'hides private %s references and rolls back broken references',
+    (type) => {
+      const owner = campaignFixture()
+      const other = campaignFixture()
+      const hiddenId = (seed: CampaignSeed) =>
+        ({
+          dialogue: seed.npcs[1].id,
+          location: seed.locations[1].id,
+          clue: seed.facts[1].id,
+        })[type]
+      const block = (id: string): SceneDraft['blocks'][number] =>
+        (
+          ({
+            dialogue: { type: 'dialogue', npcId: id, text: secret },
+            location: { type: 'location', locationId: id },
+            clue: { type: 'clue', factId: id },
+          }) satisfies Record<typeof type, SceneDraft['blocks'][number]>
+        )[type]
+
+      storage.createCampaign(other)
+      owner.scene.blocks = [block(hiddenId(owner))]
+      const opening = storage.createCampaign(owner)
+      expect(opening.scene.blocks).toEqual([])
+      expect(JSON.stringify(opening)).not.toContain(secret)
+      const action = request()
+      const attempt = reserve(owner.id, action)
+      const worldBefore = peer.loadWorld(owner.id)
+
+      for (const invalidId of [randomUUID(), hiddenId(other)]) {
+        const invalidSeed = campaignFixture()
+        invalidSeed.scene.blocks.push(block(invalidId))
+        expectInvalidScene(() => storage.createCampaign(invalidSeed), invalidId)
+        expect(peer.loadWorld(invalidSeed.id)).toBeNull()
+        expect(peer.loadPublicCampaign(invalidSeed.id)).toBeNull()
+
+        const commit = commitFixture('Rejected scene', 1)
+        commit.changes.push({
+          type: 'npc.setStatus',
+          npcId: owner.npcs[0].id,
+          status: 'dead',
+        })
+        commit.scene.blocks.push(block(invalidId))
+        expectInvalidScene(() => storage.commitTurn(attempt, commit), invalidId)
+        expect(peer.loadWorld(owner.id)).toEqual(worldBefore)
+        expect(peer.loadPublicCampaign(owner.id)).toEqual(opening)
+        expect(peer.readJournal(owner.id)).toEqual([])
+        expect(peer.reserveTurn(owner.id, action, 100)).toEqual({
+          status: 'pending',
+        })
+      }
+
+      const valid = commitFixture('Accepted scene', 1)
+      valid.scene.blocks = [block(hiddenId(owner))]
+      expect(storage.commitTurn(attempt, valid)).toMatchObject({
+        worldVersion: 1,
+        blocks: [],
+      })
+    },
+  )
 
   it('returns the original result after the world advances and normalizes request keys and text', () => {
     const seed = campaignFixture()

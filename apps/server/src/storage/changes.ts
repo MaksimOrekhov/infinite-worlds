@@ -19,10 +19,20 @@ function requireChanged(result: { changes: number }) {
   }
 }
 
+type TurnEventRange = { first: number; last: number }
+
+function requireTurnEvent(seq: number, events: TurnEventRange) {
+  if (seq < events.first || seq > events.last) {
+    throw new StorageError('invalid_change')
+  }
+  return seq
+}
+
 export function applyChange(
   db: Pick<BetterSQLite3Database, 'insert' | 'update'>,
   campaignId: string,
   change: WorldChange,
+  turnEvents: TurnEventRange,
 ) {
   switch (change.type) {
     case 'npc.move':
@@ -87,7 +97,7 @@ export function applyChange(
           campaignId,
           id: change.fact.id,
           statement: change.fact.statement,
-          establishedEventSeq: change.eventSeq,
+          establishedEventSeq: requireTurnEvent(change.eventSeq, turnEvents),
         })
         .run()
       break
@@ -97,7 +107,7 @@ export function applyChange(
           campaignId,
           npcId: change.npcId,
           factId: change.factId,
-          learnedEventSeq: change.eventSeq,
+          learnedEventSeq: requireTurnEvent(change.eventSeq, turnEvents),
         })
         .onConflictDoNothing()
         .run()
@@ -108,7 +118,7 @@ export function applyChange(
           campaignId,
           factId: change.factId,
           disclosedText: change.disclosedText,
-          learnedEventSeq: change.eventSeq,
+          learnedEventSeq: requireTurnEvent(change.eventSeq, turnEvents),
         })
         .onConflictDoNothing()
         .run()
@@ -144,7 +154,7 @@ export function applyChange(
           npcId: change.npcId,
           summary: change.summary,
           dueTick: change.dueTick,
-          originEventSeq: change.originEventSeq,
+          originEventSeq: requireTurnEvent(change.originEventSeq, turnEvents),
         })
         .run()
       break
@@ -154,7 +164,10 @@ export function applyChange(
           .update(assignments)
           .set({
             status: change.status,
-            resolvedEventSeq: change.resolvedEventSeq,
+            resolvedEventSeq: requireTurnEvent(
+              change.resolvedEventSeq,
+              turnEvents,
+            ),
           })
           .where(
             and(

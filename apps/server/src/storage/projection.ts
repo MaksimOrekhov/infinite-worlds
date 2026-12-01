@@ -9,6 +9,7 @@ import { type SceneDraft } from './contracts.ts'
 import { StorageError } from './errors.ts'
 import {
   campaigns,
+  facts,
   locations,
   npcs,
   playerKnowledge,
@@ -29,17 +30,14 @@ export function projectScene(
         break
       case 'dialogue': {
         const speaker = db
-          .select({ name: npcs.name })
+          .select({ name: npcs.name, knownToPlayer: npcs.knownToPlayer })
           .from(npcs)
-          .where(
-            and(
-              eq(npcs.campaignId, campaignId),
-              eq(npcs.id, block.npcId),
-              eq(npcs.knownToPlayer, true),
-            ),
-          )
+          .where(and(eq(npcs.campaignId, campaignId), eq(npcs.id, block.npcId)))
           .get()
-        if (speaker) {
+        if (!speaker) {
+          throw new StorageError('invalid_input')
+        }
+        if (speaker.knownToPlayer) {
           blocks.push({
             type: 'dialogue',
             speaker: speaker.name,
@@ -50,17 +48,22 @@ export function projectScene(
       }
       case 'location': {
         const location = db
-          .select({ name: locations.name })
+          .select({
+            name: locations.name,
+            knownToPlayer: locations.knownToPlayer,
+          })
           .from(locations)
           .where(
             and(
               eq(locations.campaignId, campaignId),
               eq(locations.id, block.locationId),
-              eq(locations.knownToPlayer, true),
             ),
           )
           .get()
-        if (location) {
+        if (!location) {
+          throw new StorageError('invalid_input')
+        }
+        if (location.knownToPlayer) {
           blocks.push({ type: 'location', name: location.name })
         }
         break
@@ -68,15 +71,22 @@ export function projectScene(
       case 'clue': {
         const knowledge = db
           .select({ text: playerKnowledge.disclosedText })
-          .from(playerKnowledge)
-          .where(
+          .from(facts)
+          .leftJoin(
+            playerKnowledge,
             and(
-              eq(playerKnowledge.campaignId, campaignId),
-              eq(playerKnowledge.factId, block.factId),
+              eq(playerKnowledge.campaignId, facts.campaignId),
+              eq(playerKnowledge.factId, facts.id),
             ),
           )
+          .where(
+            and(eq(facts.campaignId, campaignId), eq(facts.id, block.factId)),
+          )
           .get()
-        if (knowledge) {
+        if (!knowledge) {
+          throw new StorageError('invalid_input')
+        }
+        if (knowledge.text !== null) {
           blocks.push({ type: 'clue', text: knowledge.text })
         }
         break
