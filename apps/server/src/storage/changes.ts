@@ -11,6 +11,7 @@ import {
   npcs,
   playerKnowledge,
   relationships,
+  scheduledEvents,
 } from './schema.ts'
 
 function requireChanged(result: { changes: number }) {
@@ -153,6 +154,7 @@ export function applyChange(
           id: change.id,
           npcId: change.npcId,
           summary: change.summary,
+          taskKey: change.taskKey,
           dueTick: change.dueTick,
           originEventSeq: requireTurnEvent(change.originEventSeq, turnEvents),
         })
@@ -174,6 +176,37 @@ export function applyChange(
               eq(assignments.campaignId, campaignId),
               eq(assignments.id, change.id),
               eq(assignments.status, 'active'),
+            ),
+          )
+          .run(),
+      )
+      break
+    case 'schedule.create':
+      db.insert(scheduledEvents)
+        .values({
+          campaignId,
+          id: change.id,
+          effectKey: change.effectKey,
+          dueTick: change.dueTick,
+          originEventSeq: requireTurnEvent(change.originEventSeq, turnEvents),
+        })
+        .run()
+      break
+    case 'schedule.resolve':
+      requireChanged(
+        db
+          .update(scheduledEvents)
+          .set({
+            resolvedEventSeq: requireTurnEvent(
+              change.resolvedEventSeq,
+              turnEvents,
+            ),
+          })
+          .where(
+            and(
+              eq(scheduledEvents.campaignId, campaignId),
+              eq(scheduledEvents.id, change.id),
+              isNull(scheduledEvents.resolvedEventSeq),
             ),
           )
           .run(),

@@ -1,5 +1,5 @@
 import { fork } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import {
   cpSync,
@@ -13,12 +13,17 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import Database from 'better-sqlite3'
+import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { afterEach, beforeEach, expect, it } from 'vitest'
+import { buildApp } from '../src/app.ts'
 import { openCampaignStorage } from '../src/storage/campaign-storage.ts'
 import { backupDatabase, migrateDatabase } from '../src/storage/database.ts'
 import { campaignFixture } from './campaign-fixture.ts'
 
 const migrations = fileURLToPath(new URL('../drizzle/', import.meta.url))
+const migrationCount = readMigrationFiles({
+  migrationsFolder: migrations,
+}).length
 let folder: string
 let databasePath: string
 
@@ -36,14 +41,15 @@ function additionalMigration(sql: string) {
   const journalPath = join(localMigrations, 'meta', '_journal.json')
   const journal = JSON.parse(readFileSync(journalPath, 'utf8'))
   const last = journal.entries.at(-1)
+  const tag = `${String(last.idx + 1).padStart(4, '0')}_fixture`
   journal.entries.push({
     ...last,
     idx: last.idx + 1,
     when: last.when + 1,
-    tag: '0001_fixture',
+    tag,
   })
   writeFileSync(journalPath, JSON.stringify(journal))
-  writeFileSync(join(localMigrations, '0001_fixture.sql'), sql)
+  writeFileSync(join(localMigrations, `${tag}.sql`), sql)
   return localMigrations
 }
 
@@ -119,7 +125,7 @@ it('backs up a WAL database, and preserves earlier data across an incremental mi
         .prepare('SELECT count(*) FROM __drizzle_migrations')
         .pluck()
         .get(),
-    ).toBe(2)
+    ).toBe(migrationCount + 1)
   } finally {
     upgraded.close()
   }
@@ -131,6 +137,163 @@ it('backs up a WAL database, and preserves earlier data across an incremental mi
     } finally {
       restored.close()
     }
+  }
+})
+
+it('upgrades a version-0000 save with a committed action and never invents historical input', async () => {
+  const legacyMigrations = join(folder, 'legacy')
+  cpSync(migrations, legacyMigrations, { recursive: true })
+  const journalPath = join(legacyMigrations, 'meta', '_journal.json')
+  const journal = JSON.parse(readFileSync(journalPath, 'utf8'))
+  journal.entries = journal.entries.slice(0, 1)
+  writeFileSync(journalPath, JSON.stringify(journal))
+  await migrateDatabase(databasePath, legacyMigrations)
+
+  const seed = campaignFixture()
+  const turn = randomUUID()
+  const request = {
+    idempotencyKey: randomUUID(),
+    expectedWorldVersion: 0,
+    action: { type: 'freeText' as const, text: 'Read an old ledger' },
+  }
+  const { idempotencyKey, ...preimage } = request
+  const hash = createHash('sha256')
+    .update(JSON.stringify(preimage))
+    .digest('hex')
+  const scene0 = {
+    schemaVersion: 1,
+    worldVersion: 0,
+    title: 'Arrival',
+    blocks: [],
+    choices: [],
+  }
+  const scene1 = { ...scene0, worldVersion: 1, title: 'Old ledger' }
+  const old = new Database(databasePath)
+  let constraintsBefore: unknown
+  try {
+    old.pragma('foreign_keys = ON')
+    old.transaction(() => {
+      old
+        .prepare(
+          'INSERT INTO campaigns (id, settings_json, visual_passport_json, created_at, updated_at) VALUES (?, ?, ?, 1, 1)',
+        )
+        .run(
+          seed.id,
+          JSON.stringify(seed.settings),
+          JSON.stringify(seed.visualPassport),
+        )
+      const { mysteryFactId, schemaVersion, ...outline } = seed.storyBible
+      const insertFact = old.prepare('INSERT INTO facts VALUES (?, ?, ?, NULL)')
+      for (const { id, statement } of seed.facts)
+        insertFact.run(seed.id, id, statement)
+      old
+        .prepare('INSERT INTO story_bibles VALUES (?, ?, ?, ?)')
+        .run(seed.id, schemaVersion, mysteryFactId, JSON.stringify(outline))
+      old
+        .prepare(
+          `INSERT INTO turns
+        (campaign_id, id, idempotency_key, request_hash, expected_version, result_version, status, attempt_no, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 0, 1, 'committed', 1, 1, 2)`,
+        )
+        .run(seed.id, turn, idempotencyKey, hash)
+      old
+        .prepare(
+          "INSERT INTO world_events VALUES (?, 1, ?, 3, 'action.resolved', '{}', NULL)",
+        )
+        .run(seed.id, turn)
+      const addScene = old.prepare('INSERT INTO scenes VALUES (?, ?, ?, ?, ?)')
+      addScene.run(seed.id, 0, null, JSON.stringify(scene0), 1)
+      addScene.run(seed.id, 1, turn, JSON.stringify(scene1), 2)
+      old
+        .prepare(
+          'UPDATE campaigns SET world_version = 1, game_tick = 3, updated_at = 2 WHERE id = ?',
+        )
+        .run(seed.id)
+    })()
+    constraintsBefore = old
+      .prepare(
+        "SELECT name, sql FROM sqlite_schema WHERE type IN ('trigger', 'index') AND sql IS NOT NULL ORDER BY name",
+      )
+      .all()
+  } finally {
+    old.close()
+  }
+
+  const backupPath = await migrateDatabase(databasePath)
+  expect(backupPath).toBeDefined()
+  const previous = new Database(backupPath!, { readonly: true })
+  const upgraded = new Database(databasePath, { readonly: true })
+  try {
+    expect(
+      previous
+        .prepare('SELECT count(*) FROM __drizzle_migrations')
+        .pluck()
+        .get(),
+    ).toBe(1)
+    expect(
+      previous.prepare('PRAGMA table_info(turns)').all(),
+    ).not.toContainEqual(expect.objectContaining({ name: 'request_json' }))
+    expect(
+      upgraded.prepare('SELECT request_hash, request_json FROM turns').get(),
+    ).toEqual({ request_hash: hash, request_json: null })
+    expect(
+      upgraded
+        .prepare('SELECT choice_plans_json FROM scenes ORDER BY world_version')
+        .pluck()
+        .all(),
+    ).toEqual([null, null])
+    expect(upgraded.pragma('foreign_key_check')).toEqual([])
+    expect(
+      upgraded
+        .prepare(
+          "SELECT name, sql FROM sqlite_schema WHERE type IN ('trigger', 'index') AND sql IS NOT NULL AND tbl_name <> 'scheduled_events' ORDER BY name",
+        )
+        .all(),
+    ).toEqual(constraintsBefore)
+  } finally {
+    previous.close()
+    upgraded.close()
+  }
+
+  const app = buildApp({ LOG_LEVEL: 'silent' }, { databasePath })
+  try {
+    const url = `/api/campaigns/${seed.id}`
+    expect((await app.inject({ url })).json()).toMatchObject({
+      scene: scene1,
+      gameTick: 3,
+    })
+    expect((await app.inject({ url: `${url}/journal` })).json().scenes).toEqual(
+      [scene0, scene1],
+    )
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: `${url}/turns`,
+          payload: request,
+        })
+      ).json(),
+    ).toEqual({ status: 'committed', scene: scene1 })
+    const next = await app.inject({
+      method: 'POST',
+      url: `${url}/turns`,
+      payload: {
+        ...request,
+        expectedWorldVersion: 1,
+        idempotencyKey: randomUUID(),
+      },
+    })
+    expect(next.statusCode).toBe(422)
+    expect(next.json()).toEqual({
+      code: 'unsupported_campaign',
+      retryable: false,
+    })
+    expect((await app.inject({ url })).json()).toMatchObject({
+      scene: scene1,
+      gameTick: 3,
+    })
+  } finally {
+    await app.close()
   }
 })
 
@@ -159,7 +322,7 @@ it('rolls back a broken migration and rejects edited or unknown applied hashes',
     )
     expect(
       sqlite.prepare('SELECT count(*) FROM __drizzle_migrations').pluck().get(),
-    ).toBe(1)
+    ).toBe(migrationCount)
     sqlite
       .prepare(
         "INSERT INTO __drizzle_migrations (hash, created_at) VALUES ('unknown', 9999999999999)",

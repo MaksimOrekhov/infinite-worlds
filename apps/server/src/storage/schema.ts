@@ -89,6 +89,7 @@ export const turns = sqliteTable(
     id: entityId(),
     idempotencyKey: text('idempotency_key').notNull(),
     requestHash: text('request_hash').notNull(),
+    request: text('request_json'),
     expectedVersion: integer('expected_version').notNull(),
     resultVersion: integer('result_version'),
     status: text('status', {
@@ -274,6 +275,7 @@ export const assignments = sqliteTable(
     id: entityId(),
     npcId: text('npc_id').notNull(),
     summary: text('summary').notNull(),
+    taskKey: text('task_key'),
     status: text('status', { enum: ['active', 'completed', 'failed'] })
       .notNull()
       .default('active'),
@@ -314,6 +316,7 @@ export const scenes = sqliteTable(
     worldVersion: integer('world_version').notNull(),
     turnId: text('turn_id'),
     publicScene: json('public_scene_json'),
+    choicePlans: text('choice_plans_json', { mode: 'json' }),
     createdAt: integer('created_at').notNull(),
   },
   (t) => [
@@ -327,6 +330,37 @@ export const scenes = sqliteTable(
       'scene_turn',
       sql`(${t.worldVersion} = 0 AND ${t.turnId} IS NULL)
     OR (${t.worldVersion} > 0 AND ${t.turnId} IS NOT NULL)`,
+    ),
+  ],
+)
+
+export const scheduledEvents = sqliteTable(
+  'scheduled_events',
+  {
+    campaignId: campaignId(),
+    id: entityId(),
+    effectKey: text('effect_key').notNull(),
+    dueTick: integer('due_tick').notNull(),
+    originEventSeq: integer('origin_event_seq').notNull(),
+    resolvedEventSeq: integer('resolved_event_seq'),
+  },
+  (t) => [
+    primaryKey({ columns: [t.campaignId, t.id] }),
+    foreignKey({
+      columns: [t.campaignId, t.originEventSeq],
+      foreignColumns: [worldEvents.campaignId, worldEvents.seq],
+    }),
+    foreignKey({
+      columns: [t.campaignId, t.resolvedEventSeq],
+      foreignColumns: [worldEvents.campaignId, worldEvents.seq],
+    }),
+    index('scheduled_due')
+      .on(t.campaignId, t.dueTick)
+      .where(sql`${t.resolvedEventSeq} IS NULL`),
+    check(
+      'scheduled_event_order',
+      sql`${t.dueTick} >= 0 AND
+      (${t.resolvedEventSeq} IS NULL OR ${t.resolvedEventSeq} >= ${t.originEventSeq})`,
     ),
   ],
 )

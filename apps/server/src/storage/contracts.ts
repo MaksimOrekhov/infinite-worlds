@@ -1,5 +1,6 @@
 import { visualPassportSchema } from '@infinite-worlds/contracts'
 import { z } from 'zod'
+import { actionPlanSchema } from '../game/action-plan.ts'
 
 export const idSchema = z.uuid().transform((id) => id.toLowerCase())
 export const nonnegative = z.int().nonnegative()
@@ -22,7 +23,7 @@ const relationship = z.strictObject({
   trust: z.int().min(-100).max(100),
 })
 
-const sceneDraft = z.strictObject({
+export const sceneDraftSchema = z.strictObject({
   title: label,
   blocks: z
     .array(
@@ -37,9 +38,20 @@ const sceneDraft = z.strictObject({
   choices: z.array(z.strictObject({ id: idSchema, label })).max(12),
 })
 
+export const choicePlansSchema = z
+  .array(z.strictObject({ id: idSchema, plan: actionPlanSchema }))
+  .max(12)
+
+export const campaignSettingsSchema = z.strictObject({
+  title: label,
+  setting: label,
+  language: label,
+  scenario: z.strictObject({ key: label, version: positive }).optional(),
+})
+
 export const campaignSeedSchema = z.strictObject({
   id: idSchema,
-  settings: z.strictObject({ title: label, setting: label, language: label }),
+  settings: campaignSettingsSchema,
   visualPassport: visualPassportSchema,
   playerLocationId: idSchema,
   startingGameTick: nonnegative,
@@ -71,7 +83,8 @@ export const campaignSeedSchema = z.strictObject({
   npcKnowledge: z.array(npcKnowledge),
   playerKnowledge: z.array(playerKnowledge),
   relationships: z.array(relationship),
-  scene: sceneDraft,
+  scene: sceneDraftSchema,
+  choicePlans: choicePlansSchema.optional(),
 })
 
 export const worldChangeSchema = z.discriminatedUnion('type', [
@@ -104,6 +117,7 @@ export const worldChangeSchema = z.discriminatedUnion('type', [
     id: idSchema,
     npcId: idSchema,
     summary: text,
+    taskKey: label.optional(),
     dueTick: nonnegative,
     originEventSeq: positive,
   }),
@@ -111,6 +125,18 @@ export const worldChangeSchema = z.discriminatedUnion('type', [
     type: z.literal('assignment.resolve'),
     id: idSchema,
     status: z.enum(['completed', 'failed']),
+    resolvedEventSeq: positive,
+  }),
+  z.strictObject({
+    type: z.literal('schedule.create'),
+    id: idSchema,
+    effectKey: label,
+    dueTick: nonnegative,
+    originEventSeq: positive,
+  }),
+  z.strictObject({
+    type: z.literal('schedule.resolve'),
+    id: idSchema,
     resolvedEventSeq: positive,
   }),
 ])
@@ -129,17 +155,19 @@ export const turnCommitSchema = z.strictObject({
         type: label,
         payload: z.json(),
         causeEventSeq: positive.nullable(),
+        gameTick: nonnegative.optional(),
       }),
     )
     .min(1),
   changes: z.array(worldChangeSchema),
-  scene: sceneDraft,
+  scene: sceneDraftSchema,
+  choicePlans: choicePlansSchema.optional(),
 })
 
 export type CampaignSeed = z.input<typeof campaignSeedSchema>
 export type TurnAttempt = z.infer<typeof turnAttemptSchema>
 export type TurnCommit = z.input<typeof turnCommitSchema>
 export type WorldChange = z.infer<typeof worldChangeSchema>
-export type SceneDraft = z.infer<typeof sceneDraft>
+export type SceneDraft = z.infer<typeof sceneDraftSchema>
 
 export { failureCode as failureCodeSchema }

@@ -3,6 +3,7 @@ import {
   turnRequestSchema,
   type PublicScene,
   type TurnRequest,
+  type TurnStatus,
 } from '@infinite-worlds/contracts'
 import { and, eq, gt, lte, max } from 'drizzle-orm'
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3'
@@ -14,6 +15,7 @@ import {
   type TurnAttempt,
   type TurnCommit,
   campaignSeedSchema,
+  choicePlansSchema,
   failureCodeSchema,
   idSchema,
   nonnegative,
@@ -24,6 +26,11 @@ import { openMigratedDatabase, resolveDatabasePath } from './database.ts'
 import { StorageError, storageOperation } from './errors.ts'
 import { loadScene, projectScene, readPublicCampaign } from './projection.ts'
 import {
+  readCampaignList,
+  readCampaignView,
+  readPublicJournal,
+} from './game-reads.ts'
+import {
   assignments,
   campaigns,
   facts,
@@ -32,6 +39,7 @@ import {
   npcs,
   playerKnowledge,
   relationships,
+  scheduledEvents,
   scenes,
   storyBibles,
   turns,
@@ -66,18 +74,28 @@ const usageReportSchema = z.discriminatedUnion('status', [
   }),
 ])
 
-function requestHash(request: TurnRequest) {
+function normalizedRequest(request: TurnRequest) {
   const { action, expectedWorldVersion } = request
   const actionFields =
     action.type === 'choose'
       ? { type: action.type, choiceId: action.choiceId }
       : { type: action.type, text: action.text }
-  return createHash('sha256')
-    .update(
-      JSON.stringify({ expectedWorldVersion, action: actionFields }),
-      'utf8',
-    )
-    .digest('hex')
+  return JSON.stringify({ expectedWorldVersion, action: actionFields })
+}
+
+function checkChoicePlans(
+  scene: PublicScene,
+  plans?: z.infer<typeof choicePlansSchema>,
+) {
+  if (!plans) return
+  const ids = new Set(plans.map(({ id }) => id))
+  if (
+    ids.size !== plans.length ||
+    ids.size !== scene.choices.length ||
+    scene.choices.some(({ id }) => !ids.has(id))
+  ) {
+    throw new StorageError('invalid_input')
+  }
 }
 
 function currentEventSeq(
@@ -190,11 +208,13 @@ export function openCampaignStorage(
             }
 
             const scene = projectScene(tx, campaignId, 0, seed.scene)
+            checkChoicePlans(scene, seed.choicePlans)
             tx.insert(scenes)
               .values({
                 campaignId,
                 worldVersion: 0,
                 publicScene: scene,
+                choicePlans: seed.choicePlans,
                 createdAt: now,
               })
               .run()
@@ -215,8 +235,62 @@ export function openCampaignStorage(
       )
     },
 
+    loadCampaignView(id: string) {
+      return storageOperation(() =>
+        db.transaction((tx) => readCampaignView(tx, idSchema.parse(id))),
+      )
+    },
+
+    listCampaigns(offset: number, limit: number) {
+      return storageOperation(() =>
+        db.transaction((tx) => readCampaignList(tx, offset, limit)),
+      )
+    },
+
+    loadPublicJournal(id: string, afterVersion: number, limit: number) {
+      return storageOperation(() =>
+        db.transaction((tx) =>
+          readPublicJournal(tx, idSchema.parse(id), afterVersion, limit),
+        ),
+      )
+    },
+
+    loadTurnStatus(id: string, rawKey: string): TurnStatus | null {
+      return storageOperation(() =>
+        db.transaction((tx) => {
+          const campaignId = idSchema.parse(id)
+          const key = idSchema.parse(rawKey)
+          const turn = tx
+            .select()
+            .from(turns)
+            .where(
+              and(
+                eq(turns.campaignId, campaignId),
+                eq(turns.idempotencyKey, key),
+              ),
+            )
+            .get()
+          if (!turn) return null
+          if (turn.status === 'committed' && turn.resultVersion !== null) {
+            return {
+              status: 'committed',
+              scene: loadScene(tx, campaignId, turn.resultVersion),
+            }
+          }
+          if (turn.status === 'pending') {
+            return (turn.leaseUntil ?? 0) <= clock()
+              ? { status: 'failed', reason: 'interrupted' }
+              : { status: 'pending' }
+          }
+          if (turn.failureCode)
+            return { status: 'failed', reason: turn.failureCode }
+          throw new StorageError('unavailable')
+        }),
+      )
+    },
+
     // Only server modules may use the private snapshot.
-    loadWorld(id: string) {
+    loadWorld(id: string, liveAttempt?: TurnAttempt) {
       return storageOperation(() =>
         db.transaction((tx) => {
           const campaignId = idSchema.parse(id)
@@ -227,6 +301,18 @@ export function openCampaignStorage(
             .get()
           if (!campaign) {
             return null
+          }
+          if (
+            liveAttempt &&
+            (liveAttempt.campaignId !== campaignId ||
+              campaign.worldVersion !== liveAttempt.expectedVersion ||
+              !tx
+                .select({ id: turns.id })
+                .from(turns)
+                .where(liveTurn(liveAttempt, clock()))
+                .get())
+          ) {
+            throw new StorageError('attempt_inactive')
           }
           const bible = tx
             .select()
@@ -274,6 +360,24 @@ export function openCampaignStorage(
               .from(assignments)
               .where(eq(assignments.campaignId, campaignId))
               .all(),
+            scheduledEvents: tx
+              .select()
+              .from(scheduledEvents)
+              .where(eq(scheduledEvents.campaignId, campaignId))
+              .all(),
+            confirmedScene: tx
+              .select({
+                scene: scenes.publicScene,
+                choicePlans: scenes.choicePlans,
+              })
+              .from(scenes)
+              .where(
+                and(
+                  eq(scenes.campaignId, campaignId),
+                  eq(scenes.worldVersion, campaign.worldVersion),
+                ),
+              )
+              .get(),
             lastEventSeq: currentEventSeq(tx, campaignId),
           }
         }),
@@ -329,7 +433,10 @@ export function openCampaignStorage(
         const campaignId = idSchema.parse(id)
         const request = turnRequestSchema.parse(rawRequest)
         const leaseDuration = z.int().positive().parse(leaseMs)
-        const hash = requestHash(request)
+        const requestJson = normalizedRequest(request)
+        const hash = createHash('sha256')
+          .update(requestJson, 'utf8')
+          .digest('hex')
 
         return db.transaction(
           (tx) => {
@@ -431,6 +538,7 @@ export function openCampaignStorage(
                   expectedVersion: attempt.expectedVersion,
                   idempotencyKey: request.idempotencyKey,
                   requestHash: hash,
+                  request: requestJson,
                   createdAt: now,
                 })
                 .run()
@@ -442,7 +550,7 @@ export function openCampaignStorage(
       })
     },
 
-    commitTurn(rawAttempt: TurnAttempt, input: TurnCommit) {
+    commitTurn(rawAttempt: TurnAttempt, input: TurnCommit, deadline?: number) {
       return storageOperation(() => {
         const attempt = turnAttemptSchema.parse(rawAttempt)
         const commit = turnCommitSchema.parse(input)
@@ -451,6 +559,9 @@ export function openCampaignStorage(
         return db.transaction(
           (tx) => {
             const now = nonnegative.parse(clock())
+            if (deadline !== undefined && now >= deadline) {
+              throw new StorageError('attempt_inactive')
+            }
             if (
               !tx
                 .select({ id: turns.id })
@@ -495,7 +606,13 @@ export function openCampaignStorage(
 
             const previousEventSeq = currentEventSeq(tx, campaignId)
             let seq = previousEventSeq
+            let lastTick = campaign.tick
             for (const event of commit.events) {
+              const gameTick = event.gameTick ?? commit.gameTick
+              if (gameTick < lastTick || gameTick > commit.gameTick) {
+                throw new StorageError('invalid_change')
+              }
+              lastTick = gameTick
               seq = nonnegative.parse(seq + 1)
               tx.insert(worldEvents)
                 .values({
@@ -503,7 +620,7 @@ export function openCampaignStorage(
                   campaignId,
                   turnId,
                   seq,
-                  gameTick: commit.gameTick,
+                  gameTick,
                 })
                 .run()
             }
@@ -517,7 +634,11 @@ export function openCampaignStorage(
               worldVersion,
               commit.scene,
             )
+            checkChoicePlans(scene, commit.choicePlans)
             const completedAt = nonnegative.parse(clock())
+            if (deadline !== undefined && completedAt >= deadline) {
+              throw new StorageError('attempt_inactive')
+            }
             const completed = tx
               .update(turns)
               .set({
@@ -537,6 +658,7 @@ export function openCampaignStorage(
                 worldVersion,
                 turnId,
                 publicScene: scene,
+                choicePlans: commit.choicePlans,
                 createdAt: completedAt,
               })
               .run()

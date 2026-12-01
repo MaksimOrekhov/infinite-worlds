@@ -8,12 +8,12 @@
     "pnpm": "12.25.1"
   },
   "scripts": {
-    "dev": "node --env-file-if-exists=.env scripts/dev.mts",
+    "dev": "pnpm --filter @infinite-worlds/contracts build && node --env-file-if-exists=.env scripts/dev.mts",
     "lint": "eslint . --max-warnings=0 && prettier --check .",
     "typecheck": "pnpm --filter @infinite-worlds/contracts build && tsc --noEmit && pnpm -r run typecheck",
     "test": "pnpm --filter @infinite-worlds/contracts build && vitest run apps/server packages/contracts",
     "build": "pnpm -r run build",
-    "test:smoke": "playwright test",
+    "test:smoke": "pnpm --filter @infinite-worlds/contracts build && playwright test",
     "db:migrate": "pnpm --filter @infinite-worlds/server db:migrate",
     "db:backup": "pnpm --filter @infinite-worlds/server db:backup"
   },
