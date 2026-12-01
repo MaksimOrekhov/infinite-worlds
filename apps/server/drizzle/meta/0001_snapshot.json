@@ -1,0 +1,1550 @@
+{
+  "version": "6",
+  "dialect": "sqlite",
+  "id": "d3373efb-bb55-4146-b2b5-c6e33d42ef5f",
+  "prevId": "0069a8fa-7eb9-4052-96ad-3c97f455decb",
+  "tables": {
+    "assignments": {
+      "name": "assignments",
+      "columns": {
+        "campaign_id": {
+          "name": "campaign_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "npc_id": {
+          "name": "npc_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "summary": {
+          "name": "summary",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "task_key": {
+          "name": "task_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "status": {
+          "name": "status",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "default": "'active'"
+        },
+        "due_tick": {
+          "name": "due_tick",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "origin_event_seq": {
+          "name": "origin_event_seq",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "resolved_event_seq": {
+          "name": "resolved_event_seq",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        }
+      },
+      "indexes": {
+        "assignments_due": {
+          "name": "assignments_due",
+          "columns": [
+            "campaign_id",
+            "status",
+            "due_tick"
+          ],
+          "isUnique": false
+        }
+      },
+      "foreignKeys": {
+        "assignments_campaign_id_campaigns_id_fk": {
+          "name": "assignments_campaign_id_campaigns_id_fk",
+          "tableFrom": "assignments",
+          "tableTo": "campaigns",
+          "columnsFrom": [
+            "campaign_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "assignments_campaign_id_npc_id_npcs_campaign_id_id_fk": {
+          "name": "assignments_campaign_id_npc_id_npcs_campaign_id_id_fk",
+          "tableFrom": "assignments",
+          "tableTo": "npcs",
+          "columnsFrom": [
+            "campaign_id",
+            "npc_id"
+          ],
+          "columnsTo": [
+            "campaign_id",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "assignments_campaign_id_origin_event_seq_world_events_campaign_id_seq_fk": {
+          "name": "assignments_campaign_id_origin_event_seq_world_events_campaign_id_seq_fk",
+          "tableFrom": "assignments",
+          "tableTo": "world_events",
+          "columnsFrom": [
+            "campaign_id",
+            "origin_event_seq"
+          ],
+          "columnsTo": [
+            "campaign_id",
+            "seq"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "assignments_campaign_id_resolved_event_seq_world_events_campaign_id_seq_fk": {
+          "name": "assignments_campaign_id_resolved_event_seq_world_events_campaign_id_seq_fk",
+          "tableFrom": "assignments",
+          "tableTo": "world_events",
+          "columnsFrom": [
+            "campaign_id",
+            "resolved_event_seq"
+          ],
+          "columnsTo": [
+            "campaign_id",
+            "seq"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "assignments_campaign_id_id_pk": {
+          "columns": [
+            "campaign_id",
+            "id"
+          ],
+          "name": "assignments_campaign_id_id_pk"
+        }
+      },
+      "uniqueConstraints": {},
+      "checkConstraints": {
+        "assignment_status_fields": {
+          "name": "assignment_status_fields",
+          "value": "\"assignments\".\"due_tick\" >= 0 AND (\n    (\"assignments\".\"status\" = 'active' AND \"assignments\".\"resolved_event_seq\" IS NULL)\n    OR (\"assignments\".\"status\" IN ('completed', 'failed') AND \"assignments\".\"resolved_event_seq\" IS NOT NULL\n      AND \"assignments\".\"resolved_event_seq\" >= \"assignments\".\"origin_event_seq\")\n  )"
+        }
+      }
+    },
+    "campaigns": {
+      "name": "campaigns",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "settings_json": {
+          "name": "settings_json",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "visual_passport_json": {
+          "name": "visual_passport_json",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "world_version": {
+          "name": "world_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "default": 0
+        },
+        "game_tick": {
+          "name": "game_tick",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "default": 0
+        },
+        "player_location_id": {
+          "name": "player_location_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "campaigns_id_player_location_id_locations_campaign_id_id_fk": {
+          "name": "campaigns_id_player_location_id_locations_campaign_id_id_fk",
+          "tableFrom": "campaigns",
+          "tableTo": "locations",
+          "columnsFrom": [
+            "id",
+            "player_location_id"
+          ],
+          "columnsTo": [
+            "campaign_id",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "checkConstraints": {
+        "campaign_nonnegative": {
+          "name": "campaign_nonnegative",
+          "value": "\"campaigns\".\"world_version\" >= 0 AND \"campaigns\".\"game_tick\" >= 0"
+        }
+      }
+    },
+    "facts": {
+      "name": "facts",
+      "columns": {
+        "campaign_id": {
+          "name": "campaign_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "statement": {
+          "name": "statement",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "established_event_seq": {
+          "name": "established_event_seq",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "facts_campaign_id_campaigns_id_fk": {
+          "name": "facts_campaign_id_campaigns_id_fk",
+          "tableFrom": "facts",
+          "tableTo": "campaigns",
+          "columnsFrom": [
+            "campaign_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "facts_campaign_id_established_event_seq_world_events_campaign_id_seq_fk": {
+          "name": "facts_campaign_id_established_event_seq_world_events_campaign_id_seq_fk",
+          "tableFrom": "facts",
+          "tableTo": "world_events",
+          "columnsFrom": [
+            "campaign_id",
+            "established_event_seq"
+          ],
+          "columnsTo": [
+            "campaign_id",
+            "seq"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "facts_campaign_id_id_pk": {
+          "columns": [
+            "campaign_id",
+            "id"
+          ],
+          "name": "facts_campaign_id_id_pk"
+        }
+      },
+      "uniqueConstraints": {},
+      "checkConstraints": {}
+    },
+    "locations": {
+      "name": "locations",
+      "columns": {
+        "campaign_id": {
+          "name": "campaign_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "name": {
+          "name": "name",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "description": {
+          "name": "description",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "known_to_player": {
+          "name": "known_to_player",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "default": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "locations_campaign_id_campaigns_id_fk": {
+          "name": "locations_campaign_id_campaigns_id_fk",
+          "tableFrom": "locations",
+          "tableTo": "campaigns",
+          "columnsFrom": [
+            "campaign_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "locations_campaign_id_id_pk": {
+          "columns": [
+            "campaign_id",
+            "id"
+          ],
+          "name": "locations_campaign_id_id_pk"
+        }
+      },
+      "uniqueConstraints": {},
+      "checkConstraints": {
+        "location_visibility": {
+          "name": "location_visibility",
+          "value": "\"locations\".\"known_to_player\" IN (0, 1)"
+        }
+      }
+    },
+    "npc_knowledge": {
+      "name": "npc_knowledge",
+      "columns": {
+        "campaign_id": {
+          "name": "campaign_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "npc_id": {
+          "name": "npc_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "fact_id": {
+          "name": "fact_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "learned_event_seq": {
+          "name": "learned_event_seq",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "npc_knowledge_campaign_id_campaigns_id_fk": {
+          "name": "npc_knowledge_campaign_id_campaigns_id_fk",
+          "tableFrom": "npc_knowledge",
+          "tableTo": "campaigns",
+          "columnsFrom": [
+            "campaign_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "npc_knowledge_campaign_id_npc_id_npcs_campaign_id_id_fk": {
+          "name": "npc_knowledge_campaign_id_npc_id_npcs_campaign_id_id_fk",
+          "tableFrom": "npc_knowledge",
+          "tableTo": "npcs",
+          "columnsFrom": [
+            "campaign_id",
+            "npc_id"
+          ],
+          "columnsTo": [
+            "campaign_id",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "npc_knowledge_campaign_id_fact_id_facts_campaign_id_id_fk": {
+          "name": "npc_knowledge_campaign_id_fact_id_facts_campaign_id_id_fk",
+          "tableFrom": "npc_knowledge",
+          "tableTo": "facts",
+          "columnsFrom": [
+            "campaign_id",
+            "fact_id"
+          ],
+          "columnsTo": [
+            "campaign_id",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "npc_knowledge_campaign_id_learned_event_seq_world_events_campaign_id_seq_fk": {
+          "name": "npc_knowledge_campaign_id_learned_event_seq_world_events_campaign_id_seq_fk",
+          "tableFrom": "npc_knowledge",
+          "tableTo": "world_events",
+          "columnsFrom": [
+            "campaign_id",
+            "learned_event_seq"
+          ],
+          "columnsTo": [
+            "campaign_id",
+            "seq"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "npc_knowledge_campaign_id_npc_id_fact_id_pk": {
+          "columns": [
+            "campaign_id",
+            "npc_id",
+            "fact_id"
+          ],
+          "name": "npc_knowledge_campaign_id_npc_id_fact_id_pk"
+        }
+      },
+      "uniqueConstraints": {},
+      "checkConstraints": {}
+    },
+    "npcs": {
+      "name": "npcs",
+      "columns": {
+        "campaign_id": {
+          "name": "campaign_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "name": {
+          "name": "name",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "location_id": {
+          "name": "location_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "status": {
+          "name": "status",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "profile_json": {
+          "name": "profile_json",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "known_to_player": {
+          "name": "known_to_player",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "default": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "npcs_campaign_id_campaigns_id_fk": {
+          "name": "npcs_campaign_id_campaigns_id_fk",
+          "tableFrom": "npcs",
+          "tableTo": "campaigns",
+          "columnsFrom": [
+            "campaign_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "npcs_campaign_id_location_id_locations_campaign_id_id_fk": {
+          "name": "npcs_campaign_id_location_id_locations_campaign_id_id_fk",
+          "tableFrom": "npcs",
+          "tableTo": "locations",
+          "columnsFrom": [
+            "campaign_id",
+            "location_id"
+          ],
+          "columnsTo": [
+            "campaign_id",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "npcs_campaign_id_id_pk": {
+          "columns": [
+            "campaign_id",
+            "id"
+          ],
+          "name": "npcs_campaign_id_id_pk"
+        }
+      },
+      "uniqueConstraints": {},
+      "checkConstraints": {
+        "npc_status": {
+          "name": "npc_status",
+          "value": "\"npcs\".\"status\" IN ('active', 'dead')"
+        },
+        "npc_visibility": {
+          "name": "npc_visibility",
+          "value": "\"npcs\".\"known_to_player\" IN (0, 1)"
+        }
+      }
+    },
+    "player_knowledge": {
+      "name": "player_knowledge",
+      "columns": {
+        "campaign_id": {
+          "name": "campaign_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "fact_id": {
+          "name": "fact_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "disclosed_text": {
+          "name": "disclosed_text",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "learned_event_seq": {
+          "name": "learned_event_seq",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "player_knowledge_campaign_id_campaigns_id_fk": {
+          "name": "player_knowledge_campaign_id_campaigns_id_fk",
+          "tableFrom": "player_knowledge",
+          "tableTo": "campaigns",
+          "columnsFrom": [
+            "campaign_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "player_knowledge_campaign_id_fact_id_facts_campaign_id_id_fk": {
+          "name": "player_knowledge_campaign_id_fact_id_facts_campaign_id_id_fk",
+          "tableFrom": "player_knowledge",
+          "tableTo": "facts",
+          "columnsFrom": [
+            "campaign_id",
+            "fact_id"
+          ],
+          "columnsTo": [
+            "campaign_id",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "player_knowledge_campaign_id_learned_event_seq_world_events_campaign_id_seq_fk": {
+          "name": "player_knowledge_campaign_id_learned_event_seq_world_events_campaign_id_seq_fk",
+          "tableFrom": "player_knowledge",
+          "tableTo": "world_events",
+          "columnsFrom": [
+            "campaign_id",
+            "learned_event_seq"
+          ],
+          "columnsTo": [
+            "campaign_id",
+            "seq"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "player_knowledge_campaign_id_fact_id_pk": {
+          "columns": [
+            "campaign_id",
+            "fact_id"
+          ],
+          "name": "player_knowledge_campaign_id_fact_id_pk"
+        }
+      },
+      "uniqueConstraints": {},
+      "checkConstraints": {}
+    },
+    "relationships": {
+      "name": "relationships",
+      "columns": {
+        "campaign_id": {
+          "name": "campaign_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "source_npc_id": {
+          "name": "source_npc_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "target_npc_id": {
+          "name": "target_npc_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "trust": {
+          "name": "trust",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        }
+      },
+      "indexes": {
+        "relationships_npc": {
+          "name": "relationships_npc",
+          "columns": [
+            "campaign_id",
+            "source_npc_id",
+            "target_npc_id"
+          ],
+          "isUnique": true,
+          "where": "\"relationships\".\"target_npc_id\" IS NOT NULL"
+        },
+        "relationships_player": {
+          "name": "relationships_player",
+          "columns": [
+            "campaign_id",
+            "source_npc_id"
+          ],
+          "isUnique": true,
+          "where": "\"relationships\".\"target_npc_id\" IS NULL"
+        }
+      },
+      "foreignKeys": {
+        "relationships_campaign_id_campaigns_id_fk": {
+          "name": "relationships_campaign_id_campaigns_id_fk",
+          "tableFrom": "relationships",
+          "tableTo": "campaigns",
+          "columnsFrom": [
+            "campaign_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "relationships_campaign_id_source_npc_id_npcs_campaign_id_id_fk": {
+          "name": "relationships_campaign_id_source_npc_id_npcs_campaign_id_id_fk",
+          "tableFrom": "relationships",
+          "tableTo": "npcs",
+          "columnsFrom": [
+            "campaign_id",
+            "source_npc_id"
+          ],
+          "columnsTo": [
+            "campaign_id",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "relationships_campaign_id_target_npc_id_npcs_campaign_id_id_fk": {
+          "name": "relationships_campaign_id_target_npc_id_npcs_campaign_id_id_fk",
+          "tableFrom": "relationships",
+          "tableTo": "npcs",
+          "columnsFrom": [
+            "campaign_id",
+            "target_npc_id"
+          ],
+          "columnsTo": [
+            "campaign_id",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "checkConstraints": {
+        "relationship_trust": {
+          "name": "relationship_trust",
+          "value": "\"relationships\".\"trust\" BETWEEN -100 AND 100 AND \"relationships\".\"source_npc_id\" IS NOT \"relationships\".\"target_npc_id\""
+        }
+      }
+    },
+    "scenes": {
+      "name": "scenes",
+      "columns": {
+        "campaign_id": {
+          "name": "campaign_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "world_version": {
+          "name": "world_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "turn_id": {
+          "name": "turn_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "public_scene_json": {
+          "name": "public_scene_json",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "choice_plans_json": {
+          "name": "choice_plans_json",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        }
+      },
+      "indexes": {
+        "scenes_campaign_id_turn_id_unique": {
+          "name": "scenes_campaign_id_turn_id_unique",
+          "columns": [
+            "campaign_id",
+            "turn_id"
+          ],
+          "isUnique": true
+        }
+      },
+      "foreignKeys": {
+        "scenes_campaign_id_campaigns_id_fk": {
+          "name": "scenes_campaign_id_campaigns_id_fk",
+          "tableFrom": "scenes",
+          "tableTo": "campaigns",
+          "columnsFrom": [
+            "campaign_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "scenes_campaign_id_turn_id_world_version_turns_campaign_id_id_result_version_fk": {
+          "name": "scenes_campaign_id_turn_id_world_version_turns_campaign_id_id_result_version_fk",
+          "tableFrom": "scenes",
+          "tableTo": "turns",
+          "columnsFrom": [
+            "campaign_id",
+            "turn_id",
+            "world_version"
+          ],
+          "columnsTo": [
+            "campaign_id",
+            "id",
+            "result_version"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "scenes_campaign_id_world_version_pk": {
+          "columns": [
+            "campaign_id",
+            "world_version"
+          ],
+          "name": "scenes_campaign_id_world_version_pk"
+        }
+      },
+      "uniqueConstraints": {},
+      "checkConstraints": {
+        "scene_turn": {
+          "name": "scene_turn",
+          "value": "(\"scenes\".\"world_version\" = 0 AND \"scenes\".\"turn_id\" IS NULL)\n    OR (\"scenes\".\"world_version\" > 0 AND \"scenes\".\"turn_id\" IS NOT NULL)"
+        }
+      }
+    },
+    "scheduled_events": {
+      "name": "scheduled_events",
+      "columns": {
+        "campaign_id": {
+          "name": "campaign_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "effect_key": {
+          "name": "effect_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "due_tick": {
+          "name": "due_tick",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "origin_event_seq": {
+          "name": "origin_event_seq",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "resolved_event_seq": {
+          "name": "resolved_event_seq",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        }
+      },
+      "indexes": {
+        "scheduled_due": {
+          "name": "scheduled_due",
+          "columns": [
+            "campaign_id",
+            "due_tick"
+          ],
+          "isUnique": false,
+          "where": "\"scheduled_events\".\"resolved_event_seq\" IS NULL"
+        }
+      },
+      "foreignKeys": {
+        "scheduled_events_campaign_id_campaigns_id_fk": {
+          "name": "scheduled_events_campaign_id_campaigns_id_fk",
+          "tableFrom": "scheduled_events",
+          "tableTo": "campaigns",
+          "columnsFrom": [
+            "campaign_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "scheduled_events_campaign_id_origin_event_seq_world_events_campaign_id_seq_fk": {
+          "name": "scheduled_events_campaign_id_origin_event_seq_world_events_campaign_id_seq_fk",
+          "tableFrom": "scheduled_events",
+          "tableTo": "world_events",
+          "columnsFrom": [
+            "campaign_id",
+            "origin_event_seq"
+          ],
+          "columnsTo": [
+            "campaign_id",
+            "seq"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "scheduled_events_campaign_id_resolved_event_seq_world_events_campaign_id_seq_fk": {
+          "name": "scheduled_events_campaign_id_resolved_event_seq_world_events_campaign_id_seq_fk",
+          "tableFrom": "scheduled_events",
+          "tableTo": "world_events",
+          "columnsFrom": [
+            "campaign_id",
+            "resolved_event_seq"
+          ],
+          "columnsTo": [
+            "campaign_id",
+            "seq"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "scheduled_events_campaign_id_id_pk": {
+          "columns": [
+            "campaign_id",
+            "id"
+          ],
+          "name": "scheduled_events_campaign_id_id_pk"
+        }
+      },
+      "uniqueConstraints": {},
+      "checkConstraints": {
+        "scheduled_event_order": {
+          "name": "scheduled_event_order",
+          "value": "\"scheduled_events\".\"due_tick\" >= 0 AND\n      (\"scheduled_events\".\"resolved_event_seq\" IS NULL OR \"scheduled_events\".\"resolved_event_seq\" >= \"scheduled_events\".\"origin_event_seq\")"
+        }
+      }
+    },
+    "story_bibles": {
+      "name": "story_bibles",
+      "columns": {
+        "campaign_id": {
+          "name": "campaign_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "schema_version": {
+          "name": "schema_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "mystery_fact_id": {
+          "name": "mystery_fact_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "outline_json": {
+          "name": "outline_json",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "story_bibles_campaign_id_campaigns_id_fk": {
+          "name": "story_bibles_campaign_id_campaigns_id_fk",
+          "tableFrom": "story_bibles",
+          "tableTo": "campaigns",
+          "columnsFrom": [
+            "campaign_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "story_bibles_campaign_id_mystery_fact_id_facts_campaign_id_id_fk": {
+          "name": "story_bibles_campaign_id_mystery_fact_id_facts_campaign_id_id_fk",
+          "tableFrom": "story_bibles",
+          "tableTo": "facts",
+          "columnsFrom": [
+            "campaign_id",
+            "mystery_fact_id"
+          ],
+          "columnsTo": [
+            "campaign_id",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "checkConstraints": {
+        "story_bible_version": {
+          "name": "story_bible_version",
+          "value": "\"story_bibles\".\"schema_version\" = 1"
+        }
+      }
+    },
+    "turns": {
+      "name": "turns",
+      "columns": {
+        "campaign_id": {
+          "name": "campaign_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "idempotency_key": {
+          "name": "idempotency_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "request_hash": {
+          "name": "request_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "request_json": {
+          "name": "request_json",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "expected_version": {
+          "name": "expected_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "result_version": {
+          "name": "result_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "status": {
+          "name": "status",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "attempt_no": {
+          "name": "attempt_no",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "lease_until": {
+          "name": "lease_until",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "failure_code": {
+          "name": "failure_code",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        }
+      },
+      "indexes": {
+        "turns_one_pending": {
+          "name": "turns_one_pending",
+          "columns": [
+            "campaign_id"
+          ],
+          "isUnique": true,
+          "where": "\"turns\".\"status\" = 'pending'"
+        },
+        "turns_campaign_id_idempotency_key_unique": {
+          "name": "turns_campaign_id_idempotency_key_unique",
+          "columns": [
+            "campaign_id",
+            "idempotency_key"
+          ],
+          "isUnique": true
+        },
+        "turns_campaign_id_result_version_unique": {
+          "name": "turns_campaign_id_result_version_unique",
+          "columns": [
+            "campaign_id",
+            "result_version"
+          ],
+          "isUnique": true
+        },
+        "turns_campaign_id_id_result_version_unique": {
+          "name": "turns_campaign_id_id_result_version_unique",
+          "columns": [
+            "campaign_id",
+            "id",
+            "result_version"
+          ],
+          "isUnique": true
+        }
+      },
+      "foreignKeys": {
+        "turns_campaign_id_campaigns_id_fk": {
+          "name": "turns_campaign_id_campaigns_id_fk",
+          "tableFrom": "turns",
+          "tableTo": "campaigns",
+          "columnsFrom": [
+            "campaign_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "turns_campaign_id_id_pk": {
+          "columns": [
+            "campaign_id",
+            "id"
+          ],
+          "name": "turns_campaign_id_id_pk"
+        }
+      },
+      "uniqueConstraints": {},
+      "checkConstraints": {
+        "turn_version_and_attempt": {
+          "name": "turn_version_and_attempt",
+          "value": "\"turns\".\"expected_version\" >= 0 AND \"turns\".\"attempt_no\" >= 1"
+        },
+        "turn_status_fields": {
+          "name": "turn_status_fields",
+          "value": "\n    (\"turns\".\"status\" = 'pending' AND \"turns\".\"lease_until\" IS NOT NULL AND \"turns\".\"lease_until\" > \"turns\".\"updated_at\"\n      AND \"turns\".\"result_version\" IS NULL AND \"turns\".\"failure_code\" IS NULL)\n    OR (\"turns\".\"status\" = 'committed' AND \"turns\".\"lease_until\" IS NULL AND \"turns\".\"failure_code\" IS NULL\n      AND \"turns\".\"result_version\" IS NOT NULL AND \"turns\".\"result_version\" = \"turns\".\"expected_version\" + 1)\n    OR (\"turns\".\"status\" = 'failed' AND \"turns\".\"lease_until\" IS NULL AND \"turns\".\"result_version\" IS NULL\n      AND \"turns\".\"failure_code\" IS NOT NULL AND \"turns\".\"failure_code\" IN ('interrupted', 'temporary', 'rejected'))\n  "
+        }
+      }
+    },
+    "usage_records": {
+      "name": "usage_records",
+      "columns": {
+        "campaign_id": {
+          "name": "campaign_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "turn_id": {
+          "name": "turn_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "attempt_no": {
+          "name": "attempt_no",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "operation_id": {
+          "name": "operation_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "provider": {
+          "name": "provider",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "model": {
+          "name": "model",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "status": {
+          "name": "status",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "input_tokens": {
+          "name": "input_tokens",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "cached_input_tokens": {
+          "name": "cached_input_tokens",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "output_tokens": {
+          "name": "output_tokens",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "reasoning_tokens": {
+          "name": "reasoning_tokens",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        }
+      },
+      "indexes": {
+        "usage_records_campaign_id_operation_id_unique": {
+          "name": "usage_records_campaign_id_operation_id_unique",
+          "columns": [
+            "campaign_id",
+            "operation_id"
+          ],
+          "isUnique": true
+        }
+      },
+      "foreignKeys": {
+        "usage_records_campaign_id_campaigns_id_fk": {
+          "name": "usage_records_campaign_id_campaigns_id_fk",
+          "tableFrom": "usage_records",
+          "tableTo": "campaigns",
+          "columnsFrom": [
+            "campaign_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "usage_records_campaign_id_turn_id_turns_campaign_id_id_fk": {
+          "name": "usage_records_campaign_id_turn_id_turns_campaign_id_id_fk",
+          "tableFrom": "usage_records",
+          "tableTo": "turns",
+          "columnsFrom": [
+            "campaign_id",
+            "turn_id"
+          ],
+          "columnsTo": [
+            "campaign_id",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "usage_records_campaign_id_id_pk": {
+          "columns": [
+            "campaign_id",
+            "id"
+          ],
+          "name": "usage_records_campaign_id_id_pk"
+        }
+      },
+      "uniqueConstraints": {},
+      "checkConstraints": {
+        "usage_counts": {
+          "name": "usage_counts",
+          "value": "\"usage_records\".\"attempt_no\" > 0 AND (\n    (\"usage_records\".\"status\" = 'unknown' AND \"usage_records\".\"input_tokens\" IS NULL AND \"usage_records\".\"cached_input_tokens\" IS NULL\n      AND \"usage_records\".\"output_tokens\" IS NULL AND \"usage_records\".\"reasoning_tokens\" IS NULL)\n    OR (\"usage_records\".\"status\" = 'recorded' AND \"usage_records\".\"input_tokens\" IS NOT NULL AND \"usage_records\".\"input_tokens\" >= 0\n      AND \"usage_records\".\"output_tokens\" IS NOT NULL AND \"usage_records\".\"output_tokens\" >= 0\n      AND (\"usage_records\".\"cached_input_tokens\" IS NULL OR \"usage_records\".\"cached_input_tokens\" BETWEEN 0 AND \"usage_records\".\"input_tokens\")\n      AND (\"usage_records\".\"reasoning_tokens\" IS NULL OR \"usage_records\".\"reasoning_tokens\" BETWEEN 0 AND \"usage_records\".\"output_tokens\"))\n  )"
+        }
+      }
+    },
+    "world_events": {
+      "name": "world_events",
+      "columns": {
+        "campaign_id": {
+          "name": "campaign_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "seq": {
+          "name": "seq",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "turn_id": {
+          "name": "turn_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "game_tick": {
+          "name": "game_tick",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "type": {
+          "name": "type",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "payload_json": {
+          "name": "payload_json",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "cause_event_seq": {
+          "name": "cause_event_seq",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "world_events_campaign_id_campaigns_id_fk": {
+          "name": "world_events_campaign_id_campaigns_id_fk",
+          "tableFrom": "world_events",
+          "tableTo": "campaigns",
+          "columnsFrom": [
+            "campaign_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "world_events_campaign_id_turn_id_turns_campaign_id_id_fk": {
+          "name": "world_events_campaign_id_turn_id_turns_campaign_id_id_fk",
+          "tableFrom": "world_events",
+          "tableTo": "turns",
+          "columnsFrom": [
+            "campaign_id",
+            "turn_id"
+          ],
+          "columnsTo": [
+            "campaign_id",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "world_events_campaign_id_cause_event_seq_world_events_campaign_id_seq_fk": {
+          "name": "world_events_campaign_id_cause_event_seq_world_events_campaign_id_seq_fk",
+          "tableFrom": "world_events",
+          "tableTo": "world_events",
+          "columnsFrom": [
+            "campaign_id",
+            "cause_event_seq"
+          ],
+          "columnsTo": [
+            "campaign_id",
+            "seq"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "world_events_campaign_id_seq_pk": {
+          "columns": [
+            "campaign_id",
+            "seq"
+          ],
+          "name": "world_events_campaign_id_seq_pk"
+        }
+      },
+      "uniqueConstraints": {},
+      "checkConstraints": {
+        "event_order": {
+          "name": "event_order",
+          "value": "\"world_events\".\"seq\" > 0 AND \"world_events\".\"game_tick\" >= 0\n    AND (\"world_events\".\"cause_event_seq\" IS NULL OR \"world_events\".\"cause_event_seq\" < \"world_events\".\"seq\")"
+        }
+      }
+    }
+  },
+  "views": {},
+  "enums": {},
+  "_meta": {
+    "schemas": {},
+    "tables": {},
+    "columns": {}
+  },
+  "internal": {
+    "indexes": {}
+  }
+}

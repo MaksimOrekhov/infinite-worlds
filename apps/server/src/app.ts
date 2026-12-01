@@ -1,5 +1,9 @@
 import Fastify from 'fastify'
 import { z } from 'zod'
+import {
+  type CampaignRoutesOptions,
+  registerCampaignRoutes,
+} from './http/campaigns.ts'
 
 const environmentSchema = z.object({
   LOG_LEVEL: z
@@ -9,11 +13,15 @@ const environmentSchema = z.object({
 
 export const localAddress = { host: '127.0.0.1', port: 3001 }
 
-export function buildApp(environment: NodeJS.ProcessEnv = process.env) {
+export function buildApp(
+  environment: NodeJS.ProcessEnv = process.env,
+  options: CampaignRoutesOptions = {},
+) {
   const { LOG_LEVEL: level } = environmentSchema.parse(environment)
   const app = Fastify({ logger: { level } })
 
   app.get('/api/health', async () => ({ status: 'ok' }))
+  registerCampaignRoutes(app, options)
 
   return app
 }
