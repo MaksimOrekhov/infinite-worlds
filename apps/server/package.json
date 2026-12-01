@@ -1,0 +1,14 @@
+{
+  "name": "@infinite-worlds/server",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node --env-file-if-exists=../../.env dist/index.js"
+  },
+  "dependencies": {
+    "fastify": "5.12.8",
+    "zod": "4.6.7"
+  }
+}

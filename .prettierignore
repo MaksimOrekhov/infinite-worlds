@@ -1,0 +1,8 @@
+docs/PROJECT_CONTEXT.md
+docs/VISION.md
+pnpm-lock.yaml
+.local/
+coverage/
+dist/
+playwright-report/
+test-results/

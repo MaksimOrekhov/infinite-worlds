@@ -1,0 +1,19 @@
+import Fastify from 'fastify'
+import { z } from 'zod'
+
+const environmentSchema = z.object({
+  LOG_LEVEL: z
+    .enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'])
+    .default('info'),
+})
+
+export const localAddress = { host: '127.0.0.1', port: 3001 }
+
+export function buildApp(environment: NodeJS.ProcessEnv = process.env) {
+  const { LOG_LEVEL: level } = environmentSchema.parse(environment)
+  const app = Fastify({ logger: { level } })
+
+  app.get('/api/health', async () => ({ status: 'ok' }))
+
+  return app
+}
