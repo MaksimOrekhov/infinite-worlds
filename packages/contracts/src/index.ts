@@ -22,31 +22,62 @@ export const turnRequestSchema = z.strictObject({
   action: playerActionSchema,
 })
 
-export const visualPassportSchema = z.strictObject({
+export const visualPresetSchema = z.enum([
+  'neutral',
+  'sci-fi',
+  'psychological-horror',
+])
+export const visualVariants = {
+  neutral: ['folio', 'index'],
+  'sci-fi': ['survey', 'relay'],
+  'psychological-horror': ['threshold', 'echo'],
+} as const
+const visualPassportV1 = z.strictObject({
   schemaVersion: z.literal(1),
-  presetId: z.enum(['neutral', 'sci-fi', 'psychological-horror']),
+  presetId: visualPresetSchema,
 })
+const visualPassportV2 = z
+  .strictObject({
+    schemaVersion: z.literal(2),
+    presetId: visualPresetSchema,
+    variantId: z.enum([
+      'folio',
+      'index',
+      'survey',
+      'relay',
+      'threshold',
+      'echo',
+    ]),
+  })
+  .refine(({ presetId, variantId }) =>
+    visualVariants[presetId].some((variant) => variant === variantId),
+  )
+export const visualPassportSchema = z.discriminatedUnion('schemaVersion', [
+  visualPassportV1,
+  visualPassportV2,
+])
 
-export const publicSceneSchema = z
+export const sceneCueSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  effect: z.literal('transmission'),
+})
+export const sceneBlockSchema = z.discriminatedUnion('type', [
+  z.strictObject({ type: z.literal('description'), text: description }),
+  z.strictObject({
+    type: z.literal('dialogue'),
+    speaker: label,
+    text: description,
+  }),
+  z.strictObject({ type: z.literal('location'), name: label }),
+  z.strictObject({ type: z.literal('clue'), text: description }),
+])
+const sceneEnvelope = z
   .strictObject({
     schemaVersion: z.literal(1),
     worldVersion: version,
     title: label,
-    blocks: z
-      .array(
-        z.discriminatedUnion('type', [
-          z.strictObject({ type: z.literal('description'), text: description }),
-          z.strictObject({
-            type: z.literal('dialogue'),
-            speaker: label,
-            text: description,
-          }),
-          z.strictObject({ type: z.literal('location'), name: label }),
-          z.strictObject({ type: z.literal('clue'), text: description }),
-        ]),
-      )
-      .max(MAX_SCENE_BLOCKS),
     choices: z.array(choice).max(12),
+    cue: sceneCueSchema.optional(),
   })
   .refine(
     (scene) =>
@@ -56,6 +87,31 @@ export const publicSceneSchema = z
       message: 'Choice IDs must be unique',
     },
   )
+export const publicSceneSchema = sceneEnvelope.safeExtend({
+  blocks: z.array(sceneBlockSchema).max(MAX_SCENE_BLOCKS),
+})
+
+const knownBlockTypes = new Set<string>([
+  'description',
+  'dialogue',
+  'location',
+  'clue',
+])
+const unknownBlock = z
+  .object({
+    type: label.refine((type) => !knownBlockTypes.has(type)),
+  })
+  .transform(() => ({ type: 'unknown' as const }))
+const clientSceneSchema = sceneEnvelope.safeExtend({
+  blocks: z
+    .array(z.union([sceneBlockSchema, unknownBlock]))
+    .max(MAX_SCENE_BLOCKS),
+  cue: sceneCueSchema.optional().catch(undefined),
+})
+const clientPassportSchema = visualPassportSchema.catch({
+  schemaVersion: 1,
+  presetId: 'neutral',
+})
 
 export const publicCampaignSchema = z.strictObject({
   id,
@@ -114,6 +170,15 @@ export const campaignListSchema = z.strictObject({
   campaigns: z.array(campaignCard),
   nextOffset: version.nullable(),
 })
+export const publicArtifactSchema = z.strictObject({
+  id: z.literal('archive-register'),
+  kind: z.literal('document'),
+  title: label,
+  sections: z
+    .array(z.strictObject({ title: label, text: description }))
+    .min(1)
+    .max(3),
+})
 export const campaignViewSchema = publicCampaignSchema.extend({
   title: label,
   status: campaignStatusSchema,
@@ -121,6 +186,7 @@ export const campaignViewSchema = publicCampaignSchema.extend({
   location: namedEntity.nullable(),
   knownLocations: z.array(namedEntity),
   knownNpcs: z.array(namedEntity),
+  artifacts: z.array(publicArtifactSchema).max(1).optional(),
   assignments: z.array(
     z.strictObject({
       id,
@@ -134,6 +200,18 @@ export const campaignViewSchema = publicCampaignSchema.extend({
 export const publicJournalSchema = z.strictObject({
   scenes: z.array(publicSceneSchema),
   nextAfterVersion: version.nullable(),
+})
+export const clientCampaignListSchema = campaignListSchema.extend({
+  campaigns: z.array(
+    campaignCard.extend({ visualPassport: clientPassportSchema }),
+  ),
+})
+export const clientCampaignViewSchema = campaignViewSchema.extend({
+  visualPassport: clientPassportSchema,
+  scene: clientSceneSchema,
+})
+export const clientJournalSchema = publicJournalSchema.extend({
+  scenes: z.array(clientSceneSchema),
 })
 
 export const turnFailurePolicy = {
@@ -168,22 +246,29 @@ export function failedTurn(code: TurnFailureCode) {
   return { status: 'failed' as const, reason, error: { code, retryable } }
 }
 
-export const turnStatusSchema = z.discriminatedUnion('status', [
-  z.strictObject({ status: z.literal('pending') }),
-  z.strictObject({ status: z.literal('committed'), scene: publicSceneSchema }),
-  z
-    .strictObject({
-      status: z.literal('failed'),
-      reason: z.enum(['rejected', 'temporary', 'interrupted']),
-      error: z.strictObject({
-        code: turnFailureCodeSchema,
-        retryable: z.boolean(),
-      }),
-    })
-    .refine(({ reason, error }) => {
-      const policy = turnFailurePolicy[error.code]
-      return reason === policy.reason && error.retryable === policy.retryable
+const pendingTurnSchema = z.strictObject({ status: z.literal('pending') })
+const failedTurnSchema = z
+  .strictObject({
+    status: z.literal('failed'),
+    reason: z.enum(['rejected', 'temporary', 'interrupted']),
+    error: z.strictObject({
+      code: turnFailureCodeSchema,
+      retryable: z.boolean(),
     }),
+  })
+  .refine(({ reason, error }) => {
+    const policy = turnFailurePolicy[error.code]
+    return reason === policy.reason && error.retryable === policy.retryable
+  })
+export const turnStatusSchema = z.discriminatedUnion('status', [
+  pendingTurnSchema,
+  z.strictObject({ status: z.literal('committed'), scene: publicSceneSchema }),
+  failedTurnSchema,
+])
+export const clientTurnStatusSchema = z.discriminatedUnion('status', [
+  pendingTurnSchema,
+  z.strictObject({ status: z.literal('committed'), scene: clientSceneSchema }),
+  failedTurnSchema,
 ])
 export const campaignErrorSchema = z.strictObject({
   code: z.enum([
@@ -207,3 +292,8 @@ export type CampaignView = z.infer<typeof campaignViewSchema>
 export type CampaignStatus = z.infer<typeof campaignStatusSchema>
 export type TurnStatus = z.infer<typeof turnStatusSchema>
 export type CampaignError = z.infer<typeof campaignErrorSchema>
+export type ClientCampaignView = z.infer<typeof clientCampaignViewSchema>
+export type ClientScene = z.infer<typeof clientSceneSchema>
+export type ClientTurnStatus = z.infer<typeof clientTurnStatusSchema>
+export type PublicArtifact = z.infer<typeof publicArtifactSchema>
+export type CampaignCard = z.infer<typeof campaignCard>

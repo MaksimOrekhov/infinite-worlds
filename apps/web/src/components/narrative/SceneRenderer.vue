@@ -3,6 +3,7 @@ import { publicSceneSchema } from '@infinite-worlds/contracts'
 import { Diamond, MapPin } from '@lucide/vue'
 import { LazyMotion, domAnimation, m } from 'motion-v'
 import { computed } from 'vue'
+import { visualEffects } from '../../presentation/effects'
 
 const props = defineProps<{
   blocks: readonly unknown[]
@@ -32,12 +33,14 @@ const blocks = computed(() =>
 <template>
   <div
     class="narrative-blocks"
+    :class="playing && visualEffects['sequential-reveal']"
     :data-presentation="playing ? 'playing' : 'still'"
   >
     <LazyMotion :features="domAnimation">
       <m.div
         v-for="(block, index) in blocks"
         :key="sequence + ':' + index"
+        :class="playing && index === 0 && visualEffects['fade-in']"
         :initial="playing ? { opacity: 0.72, y: shift } : false"
         :animate="{ opacity: 1, y: 0 }"
         :transition="

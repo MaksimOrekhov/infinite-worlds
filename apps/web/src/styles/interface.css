@@ -194,3 +194,44 @@ button {
     --duration-ui: 0ms;
   }
 }
+
+.folio-page {
+  min-height: 100svh;
+  padding-inline: clamp(1.25rem, 5vw, 7rem);
+}
+.folio-bar {
+  min-height: 5.1rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--border);
+  gap: 1rem;
+}
+.folio-bar a {
+  display: inline-flex;
+  gap: 0.65rem;
+  align-items: center;
+  color: var(--text-muted);
+}
+.folio-bar a:hover {
+  color: var(--accent);
+}
+.folio-bar > svg {
+  width: 2rem;
+  color: var(--accent);
+}
+.folio-page main {
+  width: min(100%, 66rem);
+  margin-inline: auto;
+  padding-block: clamp(2.2rem, 7vh, 5rem);
+}
+.folio-page h1 {
+  font: 400 clamp(2.35rem, 6vw, 5.2rem)/1 var(--font-title);
+  margin: 0 0 1.65rem;
+  letter-spacing: -0.05em;
+}
+.ui-error {
+  color: var(--text-primary);
+  border-inline-start: 2px solid var(--accent);
+  padding-inline-start: 0.7rem;
+}

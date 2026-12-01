@@ -99,6 +99,7 @@ export function projectScene(
     worldVersion,
     title: draft.title,
     blocks,
+    ...(draft.cue && { cue: draft.cue }),
     choices: draft.choices.map(({ id, label }) => ({ id, label })),
   })
 }

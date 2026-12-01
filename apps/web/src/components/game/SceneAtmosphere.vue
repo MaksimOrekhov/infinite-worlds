@@ -1,6 +1,10 @@
+<script setup lang="ts">
+import { visualEffects } from '../../presentation/effects'
+</script>
 <template>
   <div
     class="scene-atmosphere"
+    :class="visualEffects.vignette"
     aria-hidden="true"
   >
     <svg
@@ -187,12 +191,33 @@
 }
 [data-theme='psychological-horror'] .horror {
   display: block;
+  transform: skewY(-2deg) translateX(1.5%);
 }
 [data-theme='neutral'] .scene-atmosphere {
   background: linear-gradient(115deg, #212323, #161819 47%, #2d2b24);
 }
 [data-theme='neutral'] .neutral {
   display: block;
+  opacity: 0.54;
+}
+[data-theme='psychological-horror'] .effect-vignette::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(ellipse at 42% 34%, transparent 32%, #0806099c 100%),
+    repeating-linear-gradient(
+      123deg,
+      transparent 0 11px,
+      #b27b7908 12px 13px,
+      transparent 14px 21px
+    );
+}
+[data-variant='relay'] .sci-fi,
+[data-variant='echo'] .horror,
+[data-variant='index'] .neutral {
+  translate: 1.8% -1%;
+  scale: 1.07;
 }
 [data-contrast='high'] .scene-atmosphere {
   opacity: 0.24;

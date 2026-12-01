@@ -29,8 +29,10 @@ function isSetting<Choices extends Record<string, string>>(
 
 export const usePreferences = defineStore('presentation-preferences', () => {
   const theme = ref<Theme>('sci-fi')
+  const overrides = ref<Record<string, Theme>>({})
   const speed = ref<Speed>('standard')
   const effects = ref(true)
+  const glitch = ref(false)
   const highContrast = ref(false)
   const scale = ref<number>(100)
   const persistent = ref(true)
@@ -43,6 +45,13 @@ export const usePreferences = defineStore('presentation-preferences', () => {
         if (isSetting(themes, saved.theme)) theme.value = saved.theme
         if (isSetting(speeds, saved.speed)) speed.value = saved.speed
         if (typeof saved.effects === 'boolean') effects.value = saved.effects
+        if (typeof saved.glitch === 'boolean') glitch.value = saved.glitch
+        if (saved.overrides && typeof saved.overrides === 'object') {
+          for (const [id, value] of Object.entries(saved.overrides)) {
+            if (/^[0-9a-f-]{36}$/u.test(id) && isSetting(themes, value))
+              overrides.value[id] = value
+          }
+        }
         if (typeof saved.highContrast === 'boolean')
           highContrast.value = saved.highContrast
         if (scales.some((value) => value === saved.scale))
@@ -53,23 +62,44 @@ export const usePreferences = defineStore('presentation-preferences', () => {
     persistent.value = false
   }
 
-  watch([theme, speed, effects, highContrast, scale], () => {
-    try {
-      localStorage.setItem(
-        storageKey,
-        JSON.stringify({
-          theme: theme.value,
-          speed: speed.value,
-          effects: effects.value,
-          highContrast: highContrast.value,
-          scale: scale.value,
-        }),
-      )
-      persistent.value = true
-    } catch {
-      persistent.value = false
-    }
-  })
+  watch(
+    [theme, overrides, speed, effects, glitch, highContrast, scale],
+    () => {
+      try {
+        localStorage.setItem(
+          storageKey,
+          JSON.stringify({
+            theme: theme.value,
+            overrides: overrides.value,
+            speed: speed.value,
+            effects: effects.value,
+            glitch: glitch.value,
+            highContrast: highContrast.value,
+            scale: scale.value,
+          }),
+        )
+        persistent.value = true
+      } catch {
+        persistent.value = false
+      }
+    },
+    { deep: true },
+  )
 
-  return { theme, speed, effects, highContrast, scale, persistent }
+  function setOverride(id: string, value: Theme | 'passport') {
+    if (value === 'passport') delete overrides.value[id]
+    else overrides.value[id] = value
+  }
+
+  return {
+    theme,
+    overrides,
+    speed,
+    effects,
+    glitch,
+    highContrast,
+    scale,
+    persistent,
+    setOverride,
+  }
 })

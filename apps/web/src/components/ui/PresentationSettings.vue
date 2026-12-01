@@ -1,18 +1,30 @@
 <script setup lang="ts">
 import { SwitchRoot, SwitchThumb } from 'reka-ui'
-import { useId } from 'vue'
+import { computed, useId } from 'vue'
 import {
   scales,
   speeds,
   themes,
   usePreferences,
+  type Theme,
 } from '../../stores/preferences'
 import GameDialog from './GameDialog.vue'
 
-defineProps<{ showTheme?: boolean }>()
+const props = defineProps<{ showTheme?: boolean; campaignId?: string }>()
 const preferences = usePreferences()
 const effectsId = useId()
 const contrastId = useId()
+const glitchId = useId()
+const chosenTheme = computed({
+  get: () =>
+    props.campaignId
+      ? (preferences.overrides[props.campaignId] ?? 'passport')
+      : preferences.theme,
+  set: (value: Theme | 'passport') => {
+    if (props.campaignId) preferences.setOverride(props.campaignId, value)
+    else if (value !== 'passport') preferences.theme = value
+  },
+})
 </script>
 
 <template>
@@ -28,9 +40,21 @@ const contrastId = useId()
       >
         <span>
           <strong>Оформление</strong>
-          <small>Предпросмотр той же сцены в другой теме.</small>
+          <small>
+            {{
+              campaignId
+                ? 'Локальное оформление этого приключения.'
+                : 'Предпросмотр той же сцены в другой теме.'
+            }}
+          </small>
         </span>
-        <select v-model="preferences.theme">
+        <select v-model="chosenTheme">
+          <option
+            v-if="campaignId"
+            value="passport"
+          >
+            Как в паспорте мира
+          </option>
           <option
             v-for="(label, value) in themes"
             :key="value"
@@ -55,6 +79,19 @@ const contrastId = useId()
           </option>
         </select>
       </label>
+      <div class="setting">
+        <div>
+          <strong :id="glitchId">Декоративный glitch</strong>
+          <small>Короткий сдвиг рамки передачи без мерцания.</small>
+        </div>
+        <SwitchRoot
+          v-model="preferences.glitch"
+          class="setting-switch"
+          :aria-labelledby="glitchId"
+        >
+          <SwitchThumb class="setting-thumb" />
+        </SwitchRoot>
+      </div>
       <div class="setting">
         <div>
           <strong :id="effectsId">Визуальные эффекты</strong>

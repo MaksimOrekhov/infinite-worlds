@@ -7,6 +7,21 @@ export const router = createRouter({
   routes: [
     { path: '/', name: 'menu', component: MainMenu },
     {
+      path: '/new',
+      name: 'new-campaign',
+      component: () => import('./pages/NewCampaign.vue'),
+    },
+    {
+      path: '/worlds',
+      name: 'library',
+      component: () => import('./pages/WorldLibrary.vue'),
+    },
+    {
+      path: '/adventure/:campaignId',
+      name: 'adventure',
+      component: () => import('./pages/AdventureScreen.vue'),
+    },
+    {
       path: '/adventure-preview',
       name: 'adventure-preview',
       component: () => import('./pages/AdventurePreview.vue'),

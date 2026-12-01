@@ -153,7 +153,10 @@
       fill="url(#atlas-points)"
       opacity=".55"
     />
-    <g stroke="url(#atlas-metal)">
+    <g
+      class="atlas-orbits"
+      stroke="url(#atlas-metal)"
+    >
       <circle
         cx="460"
         cy="407"
@@ -270,6 +273,7 @@
       cx="643"
       cy="324"
       r="51"
+      class="atlas-glow"
       fill="url(#atlas-star)"
     />
     <path
@@ -343,3 +347,46 @@
     </g>
   </svg>
 </template>
+
+<style scoped>
+.atlas-orbits {
+  transform-origin: 460px 407px;
+}
+.atlas-glow {
+  transform-origin: 643px 324px;
+}
+.main-menu .atlas-orbits {
+  animation: orbit-drift 54s ease-in-out 2 alternate;
+}
+.main-menu .atlas-glow {
+  animation: node-light 8s ease-in-out 3 alternate;
+}
+@keyframes orbit-drift {
+  from {
+    transform: rotate(0);
+  }
+  to {
+    transform: rotate(8deg);
+  }
+}
+@keyframes node-light {
+  from {
+    transform: scale(0.93);
+    opacity: 0.76;
+  }
+  to {
+    transform: scale(1.09);
+    opacity: 1;
+  }
+}
+[data-motion='off'] .atlas-orbits,
+[data-motion='off'] .atlas-glow {
+  animation: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .main-menu .atlas-orbits,
+  .main-menu .atlas-glow {
+    animation: none;
+  }
+}
+</style>

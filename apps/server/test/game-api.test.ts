@@ -154,6 +154,61 @@ it('plays the municipal archive with the same rules', async () => {
   )
 })
 
+it('projects only the disclosed archive document and keeps reads free of provider work', async () => {
+  await app.close()
+  const provider = {
+    interpret: vi.fn(mockNarrative.interpret),
+    narrate: vi.fn(mockNarrative.narrate),
+  }
+  app = buildApp({ LOG_LEVEL: 'silent' }, { databasePath, provider })
+  const first = await create('municipal-archive')
+  const second = await create('municipal-archive')
+  expect(first.visualPassport).toMatchObject({
+    schemaVersion: 2,
+    presetId: 'neutral',
+  })
+  expect(first.artifacts).toBeUndefined()
+  await play(first.id, 0, 'перейди читальный зал')
+  expect((await read(first.id)).artifacts).toBeUndefined()
+  expect((await play(first.id, 1, 'осмотри читальный зал')).cue).toBeUndefined()
+  const view = await read(first.id)
+  expect(view.artifacts).toEqual([
+    {
+      id: 'archive-register',
+      kind: 'document',
+      title: 'Лист регистрации описи',
+      sections: [
+        { title: 'Опись', text: 'На столе лежит копия описи.' },
+        { title: 'Реквизиты', text: 'Место обнаружения — читальный зал.' },
+      ],
+    },
+  ])
+  expect(JSON.stringify(view.artifacts)).not.toContain('Искомая опись подшита')
+  expect(await read(second.id)).toEqual(second)
+  expect(await read(first.id)).toEqual(view)
+  expect(provider.interpret).toHaveBeenCalledTimes(2)
+  expect(provider.narrate).toHaveBeenCalledTimes(2)
+})
+
+it('persists and replays transmission only for a publicly completed assignment', async () => {
+  const { id } = await create()
+  expect((await play(id, 0, 'перейди лаборатория')).cue).toBeUndefined()
+  expect(
+    (await play(id, 1, 'поручи Сана: проверить буфер')).cue,
+  ).toBeUndefined()
+  const key = randomUUID()
+  const completion = await command(id, 2, 'подожди 5', key)
+  expect(completion.statusCode).toBe(200)
+  expect(completion.json().scene.cue).toEqual({
+    schemaVersion: 1,
+    effect: 'transmission',
+  })
+  expect((await command(id, 2, 'подожди 5', key)).json()).toEqual(
+    completion.json(),
+  )
+  expect((await read(id)).scene).toEqual(completion.json().scene)
+})
+
 it('rejects a second active order for the same NPC and rolls back a turn that exceeds the time limit', async () => {
   const { id } = await create()
   await play(id, 0, 'перейди лаборатория')

@@ -3,8 +3,7 @@ import { join } from 'node:path'
 import { expect, test, type Page } from '@playwright/test'
 
 async function openPreview(page: Page) {
-  await page.goto('/')
-  await page.getByRole('link', { name: /Продолжить приключение/ }).click()
+  await page.goto('/#/adventure-preview')
   await expect(page.getByRole('heading', { name: 'Мостик' })).toBeVisible()
 }
 
@@ -165,7 +164,7 @@ for (const viewport of [
       ).toBeVisible()
       await expect(page.getByRole('status')).toHaveText('Сервер доступен')
       await checkLayout('01-menu')
-      await page.getByRole('link', { name: /Продолжить приключение/ }).click()
+      await page.goto('/#/adventure-preview')
       await expect(page.getByRole('heading', { name: 'Мостик' })).toBeVisible()
       await expect(
         page.getByText('Лада разрешила войти в архив.'),

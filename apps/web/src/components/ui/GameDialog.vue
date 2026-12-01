@@ -16,10 +16,11 @@ defineProps<{
   description: string
   placement?: 'center' | 'side'
 }>()
+defineEmits<{ openChange: [open: boolean] }>()
 </script>
 
 <template>
-  <DialogRoot>
+  <DialogRoot @update:open="$emit('openChange', $event)">
     <DialogTrigger as-child><slot name="trigger" /></DialogTrigger>
     <DialogPortal to="#world-overlays">
       <DialogOverlay class="game-dialog-overlay" />

@@ -1,13 +1,43 @@
 <script setup lang="ts">
 import { ArrowDownRight, Archive, Plus, SlidersHorizontal } from '@lucide/vue'
-import { onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
+import { type CampaignCard } from '@infinite-worlds/contracts'
+import { campaignApi } from '../api/campaigns'
+import { lastCampaignId } from '../stores/adventure'
 import PresentationSettings from '../components/ui/PresentationSettings.vue'
 import WorldAtlas from '../components/WorldAtlas.vue'
 import WorldMark from '../components/WorldMark.vue'
 
 const health = ref('Проверяем соединение с сервером…')
 const connection = new AbortController()
+const recentCampaign = ref<Pick<CampaignCard, 'id' | 'title'>>()
+const continueRoute = computed(() =>
+  recentCampaign.value
+    ? { name: 'adventure', params: { campaignId: recentCampaign.value.id } }
+    : { name: 'new-campaign' },
+)
+
+onMounted(async () => {
+  const saved = lastCampaignId()
+  if (saved) {
+    try {
+      const campaign = await campaignApi.load(saved, connection.signal)
+      if (campaign.status === 'active') {
+        recentCampaign.value = campaign
+        return
+      }
+    } catch {
+      /* The library can still supply an active campaign. */
+    }
+  }
+  try {
+    const { campaigns } = await campaignApi.list(0, connection.signal)
+    recentCampaign.value = campaigns.find(({ status }) => status === 'active')
+  } catch {
+    /* Create and library remain available when the server recovers. */
+  }
+})
 
 onMounted(async () => {
   try {
@@ -62,11 +92,17 @@ onUnmounted(() => connection.abort())
         >
           <RouterLink
             class="menu-continue"
-            :to="{ name: 'adventure-preview' }"
+            :to="continueRoute"
           >
             <span class="continue-caption">
-              <span>Продолжить приключение</span>
-              <small>Южный створ · Мостик</small>
+              <span>
+                {{
+                  recentCampaign
+                    ? 'Продолжить приключение'
+                    : 'Начать новое приключение'
+                }}
+              </span>
+              <small v-if="recentCampaign">{{ recentCampaign.title }}</small>
             </span>
             <ArrowDownRight
               :size="25"
@@ -74,10 +110,10 @@ onUnmounted(() => connection.abort())
               aria-hidden="true"
             />
           </RouterLink>
-          <button
-            type="button"
-            class="menu-inactive"
-            disabled
+          <RouterLink
+            v-if="recentCampaign"
+            :to="{ name: 'new-campaign' }"
+            class="menu-entry"
           >
             <Plus
               :size="19"
@@ -85,11 +121,10 @@ onUnmounted(() => connection.abort())
               aria-hidden="true"
             />
             Начать новое приключение
-          </button>
-          <button
-            type="button"
-            class="menu-inactive"
-            disabled
+          </RouterLink>
+          <RouterLink
+            :to="{ name: 'library' }"
+            class="menu-entry"
           >
             <Archive
               :size="17"
@@ -97,13 +132,12 @@ onUnmounted(() => connection.abort())
               aria-hidden="true"
             />
             Библиотека миров
-          </button>
+          </RouterLink>
         </nav>
       </div>
     </main>
 
     <footer class="menu-footer">
-      <span class="menu-build">Визуальный прототип</span>
       <span
         role="status"
         class="menu-health"
@@ -242,7 +276,7 @@ h1 span + span {
   font-size: 0.8rem;
   font-weight: 500;
 }
-.menu-inactive {
+.menu-entry {
   display: flex;
   align-items: center;
   gap: 0.85rem;
@@ -255,11 +289,17 @@ h1 span + span {
   border-bottom: 1px solid #e8c5a338;
   font-size: 0.95rem;
 }
-.menu-inactive svg {
+.menu-entry svg {
   color: var(--accent);
 }
-.menu-inactive:disabled {
-  opacity: 0.76;
+.menu-entry {
+  transition:
+    background var(--duration-ui) var(--ease-ui),
+    color var(--duration-ui) var(--ease-ui);
+}
+.menu-entry:hover {
+  background: var(--surface-panel);
+  color: var(--text-primary);
 }
 .menu-footer {
   min-height: 4.4rem;
@@ -267,10 +307,8 @@ h1 span + span {
   color: var(--text-muted);
   flex-wrap: wrap;
 }
-.menu-build {
-  letter-spacing: 0.075em;
-}
 .menu-health {
+  margin-inline-start: auto;
   display: inline-flex;
   align-items: center;
   gap: 0.52rem;
