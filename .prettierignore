@@ -1,6 +1,7 @@
 docs/PROJECT_CONTEXT.md
 docs/VISION.md
 pnpm-lock.yaml
+apps/server/drizzle/meta/
 .local/
 coverage/
 dist/

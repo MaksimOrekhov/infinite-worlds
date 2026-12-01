@@ -11,10 +11,25 @@ jobs:
     name: Checks (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    env:
+      EXPECTED_NODE_ARCH: ${{ matrix.arch }}
+      EXPECTED_NODE_PLATFORM: ${{ matrix.platform }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-15-intel]
+        include:
+          - os: ubuntu-latest
+            platform: linux
+            arch: x64
+          - os: windows-latest
+            platform: win32
+            arch: x64
+          - os: macos-15-intel
+            platform: darwin
+            arch: x64
+          - os: xcode-27
+            platform: darwin
+            arch: arm64
 
     steps:
       - uses: actions/checkout@v7.0.1
@@ -25,6 +40,7 @@ jobs:
           node-version-file: .node-version
       - uses: pnpm/action-setup@v6.1.1
       - run: pnpm install --frozen-lockfile
+      - run: node -p "process.platform + ' ' + process.arch + ' ' + process.version"
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test
