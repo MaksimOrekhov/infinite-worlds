@@ -228,3 +228,137 @@ it('continues to a valid epilogue after the optional Director counter fails', as
     ),
   ).toHaveLength(0)
 })
+
+it('keeps the original player submission pending while a sent Director request holds the sole slot', async () => {
+  let release!: () => void
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const transport = offlineCampaignTransport({
+    async intercept(phase, count, body) {
+      if (phase === 'iw_director_v1' && !count) {
+        await blocked
+        return ResponseSse(body.model, { opportunity: 'withdraw' })
+      }
+    },
+  })
+  app = buildApp(creatorEnvironment, {
+    databasePath,
+    aiTransport: { fetch: transport.fetch },
+  })
+  try {
+    const path = await create()
+    await choose(path, 'Предложить договорённость · Вечерние смены')
+    await expect
+      .poll(() =>
+        transport.calls.some(
+          ({ phase, count }) => phase === 'iw_director_v1' && !count,
+        ),
+      )
+      .toBe(true)
+    const key = randomUUID()
+    const url = path + '/turns/' + key
+    const before = transport.calls.length
+    const submitted = await app.inject({
+      method: 'POST',
+      url: path + '/turns',
+      payload: {
+        idempotencyKey: key,
+        expectedWorldVersion: 1,
+        action: {
+          type: 'freeText',
+          text: 'Объясню Вере, что жильцы уже записались на смены по графику.',
+        },
+      },
+    })
+    expect(submitted.statusCode).toBe(202)
+    expect((await app.inject(url)).json().status).toBe('pending')
+    expect(transport.calls).toHaveLength(before)
+    release()
+    await expect
+      .poll(async () => (await app.inject(url)).json().status)
+      .toBe('committed')
+    expect((await app.inject(path)).json().scene.worldVersion).toBe(2)
+    expect(
+      transport.calls
+        .slice(before)
+        .filter(({ phase, count }) => phase === 'iw_intent_v1' && !count),
+    ).toHaveLength(1)
+    expect(
+      transport.calls
+        .slice(before)
+        .filter(({ phase, count }) => phase === 'iw_narration_v1' && !count),
+    ).toHaveLength(1)
+    await expect.poll(jobState).toEqual(['stale'])
+  } finally {
+    release()
+  }
+})
+
+it('sends nothing for a queued foreground turn if the Director charge becomes unknown', async () => {
+  let release!: () => void
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const transport = offlineCampaignTransport({
+    async intercept(phase, count, body) {
+      if (phase === 'iw_director_v1' && !count) {
+        await blocked
+        return ResponseSse(body.model, { opportunity: 'withdraw' }, null)
+      }
+    },
+  })
+  app = buildApp(creatorEnvironment, {
+    databasePath,
+    aiTransport: { fetch: transport.fetch },
+  })
+  try {
+    const path = await create()
+    await choose(path, 'Предложить договорённость · Вечерние смены')
+    await expect
+      .poll(() =>
+        transport.calls.some(
+          ({ phase, count }) => phase === 'iw_director_v1' && !count,
+        ),
+      )
+      .toBe(true)
+    const key = randomUUID()
+    const url = path + '/turns/' + key
+    const before = transport.calls.length
+    const posted = await app.inject({
+      method: 'POST',
+      url: path + '/turns',
+      payload: {
+        idempotencyKey: key,
+        expectedWorldVersion: 1,
+        action: {
+          type: 'freeText',
+          text: 'Предложу вести график силами жильцов.',
+        },
+      },
+    })
+    expect(posted.statusCode).toBe(202)
+    expect((await app.inject(url)).json().status).toBe('pending')
+    release()
+    await expect
+      .poll(async () => (await app.inject(url)).json())
+      .toMatchObject({ status: 'failed', error: { code: 'budget_exceeded' } })
+    expect(transport.calls).toHaveLength(before)
+    expect((await app.inject(path)).json().scene.worldVersion).toBe(1)
+    const db = openMigratedDatabase(databasePath)
+    try {
+      expect(
+        db
+          .prepare(
+            "SELECT billing_state FROM usage_records WHERE operation = 'direct'",
+          )
+          .pluck()
+          .all(),
+      ).toEqual(['unknown'])
+    } finally {
+      db.close()
+    }
+  } finally {
+    release()
+  }
+})

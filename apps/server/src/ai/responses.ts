@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import { setTimeout as pause } from 'node:timers/promises'
 import OpenAI from 'openai'
 import { z } from 'zod'
 import { GameError } from '../game/game-error.ts'
@@ -194,6 +195,10 @@ export function createOpenAiProvider(
       (phase === 'generate' ? 65_536 : 24_000)
     )
       throw new GameError('input_limit')
+    if ('turnId' in turn.attempt && config.budget.work) {
+      while (finance.waitingForDirector(config.budget))
+        await pause(25, undefined, { signal })
+    }
     let verified = counts?.[digest]
     if (verified === undefined && verify) {
       if (signal.aborted) throw new GameError('temporary')

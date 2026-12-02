@@ -205,6 +205,22 @@ export function createFinance(db: Database, clock: () => number) {
   const audit = db.prepare(
     'INSERT INTO ai_finance_audit (campaign_id, operation_id, event, detail, created_at) VALUES (?, ?, ?, ?, ?)',
   )
+  const liveDirectorSlots = db
+    .prepare<[], { slots: bigint }>(
+      "SELECT COALESCE(SUM(slot_held), 0) AS slots FROM usage_records WHERE operation = 'direct' AND billing_state = 'dispatching'",
+    )
+    .safeIntegers()
+  const liveForeground = db.prepare<[number]>(
+    "SELECT 1 FROM turns WHERE status = 'pending' AND lease_until > ? LIMIT 1",
+  )
+
+  function waitingForDirector(policy: BudgetPolicy, exposure = totals()) {
+    const limit = BigInt(policy.concurrency)
+    return (
+      exposure.slots >= limit &&
+      exposure.slots - liveDirectorSlots.get()!.slots < limit
+    )
+  }
   function totals(campaign?: string, turn?: string): Totals {
     const where = turn ? ' AND turn_id = ?' : ''
     return db
@@ -398,9 +414,15 @@ export function createFinance(db: Database, clock: () => number) {
       if (!job && attempt.attemptNo > policy.maxAttempts)
         throw new GameError('attempt_limit')
       const exposure = totals()
-      if (job && (exposure.unknown_count > 0n || exposure.uncertain !== 0n))
+      if (
+        (job || policy.work) &&
+        (exposure.unknown_count > 0n || exposure.uncertain !== 0n)
+      )
         throw new GameError('budget_exceeded')
-      if (exposure.slots >= BigInt(policy.concurrency))
+      if (
+        exposure.slots >= BigInt(policy.concurrency) &&
+        (job || !waitingForDirector(policy, exposure))
+      )
         throw new GameError('provider_busy')
       const owner = randomUUID()
       const reservations = phases.map((phase) => {
@@ -476,6 +498,8 @@ export function createFinance(db: Database, clock: () => number) {
       }
     },
 
+    waitingForDirector,
+
     beginCount(
       turn: FundedWork,
       phase: OperationPhase,
@@ -488,6 +512,14 @@ export function createFinance(db: Database, clock: () => number) {
           const now = clock()
           requireLive(turn.attempt, now)
           policyMatches(policy)
+          if (
+            'jobId' in turn.attempt &&
+            turn.attempt.kind === 'director' &&
+            liveForeground.get(now)
+          )
+            throw new GameError('provider_busy')
+          if (policy.work && totals().unknown_count > 0n)
+            throw new GameError('budget_exceeded')
           const { campaignId } = turn.attempt
           const part = turn.reservations.find((item) => item.phase === phase)
           if (!part) throw new StorageError('conflict')
@@ -548,6 +580,12 @@ export function createFinance(db: Database, clock: () => number) {
           requireLive(turn.attempt, now)
           reap()
           policyMatches(policy)
+          if (
+            'jobId' in turn.attempt &&
+            turn.attempt.kind === 'director' &&
+            liveForeground.get(now)
+          )
+            throw new GameError('provider_busy')
           const { campaignId } = turn.attempt
           const part = turn.reservations.find((item) => item.phase === phase)
           if (!part) throw new StorageError('conflict')

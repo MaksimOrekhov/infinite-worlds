@@ -76,6 +76,7 @@ export function narrationInput(outcomes: readonly Outcome[]): NarrationPlan {
         npcDied: `Вы наблюдаете гибель персонажа «${detail}».`,
         description: detail,
         epilogue: detail,
+        closingImage: detail,
         skipped: 'Зависимое действие пропущено.',
       }[outcome.kind]
       let reference: BlockReference | undefined
@@ -100,11 +101,13 @@ export function narrationInput(outcomes: readonly Outcome[]): NarrationPlan {
 
 export function providerNarrationInput(plan: NarrationPlan): NarrationInput {
   return {
-    outcomes: plan.outcomes.map(({ id, required, templates }) => ({
-      id,
-      required,
-      templates: structuredClone(templates),
-    })),
+    outcomes: plan.outcomes
+      .filter(({ kind }) => kind !== 'closingImage')
+      .map(({ id, required, templates }) => ({
+        id,
+        required,
+        templates: structuredClone(templates),
+      })),
   }
 }
 
@@ -192,6 +195,8 @@ const negativeOutcome =
   /не (?:удал|смог|получ|поддал|стал|откр|выполн|заверш|принял|пош[её]л|продвин)|нельзя|безуспеш|отказ|неудач|невозмож|недоступ|пропущ|пропуст|преград|заперт|провал/iu
 const successClaim =
   /удал(?:ось|ся|ась)|успешн|получил|добыл|выдал|откры[лт]|заверш[ие]|выполнил|вош[её]л|добрал|разгад|обнаружил/giu
+const sensoryImage =
+  /(?:слыш|тиши|звук|шорох|запах|пах|свет|блеск|тень|стекл|дожд|ветер|сумер|темнот|капл|холод|тепл)|\b(?:sound|hush|quiet|silence|rustle|scent|smell|light|shadow|glass|rain|wind|dusk|dark|drops|cold|warmth)\b/iu
 
 function bearsAnchor(text: string, detail?: string) {
   const anchors = normalize(detail ?? '').match(/\p{L}{4,}/gu) ?? []
@@ -229,6 +234,21 @@ function usableLine(
   if (hiddenPhrases.some((phrase) => normalized.includes(phrase))) return false
 
   const { kind, detail } = outcome
+  if (kind === 'closingImage')
+    return (
+      normalized !== normalize(detail ?? '') &&
+      text.length <= 420 &&
+      !negativeOutcome.test(text) &&
+      !assertsSuccess(normalized) &&
+      !/\b(?:success|failed|died|killed|escaped|promised|returned|saved|arrived|won|lost|because|therefore)\b|(?:затоп|разруш|взорва|погиб|умер|сбеж|обещ|спас|побед|поэтому|в итоге)/iu.test(
+        text,
+      ) &&
+      sensoryImage.test(text) &&
+      text
+        .split(/[.!?…]+/u)
+        .filter((part) => part.trim())
+        .every((part) => sensoryImage.test(part))
+    )
   if (
     (outcome.reaction === 'refuse' || outcome.reaction === 'counter') &&
     assertsSuccess(normalized)

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { type CampaignSeed } from '../storage/contracts.ts'
 import {
+  emptyNarrativeState,
   type CampaignDefinition,
   type NarrativeState,
 } from './campaign-definition.ts'
@@ -36,6 +37,7 @@ export type Scenario = {
     factId: string
     reply: string
     requires?: string
+    conditions?: CampaignDefinition['routes'][number]['requires']
   }[]
   leads: readonly {
     id: string
@@ -43,6 +45,7 @@ export type Scenario = {
     label: string
     requires: readonly string[]
     factId: string
+    conditions?: CampaignDefinition['routes'][number]['requires']
   }[]
   tasks: readonly {
     id: string
@@ -52,6 +55,7 @@ export type Scenario = {
     origin: string
     factId: string
     requires?: string
+    conditions?: CampaignDefinition['routes'][number]['requires']
   }[]
   effects: readonly (
     | {
@@ -133,6 +137,7 @@ export function initialWorld(
   seed: Omit<CampaignSeed, 'storyBible'> & {
     storyBible?: CampaignSeed['storyBible']
   },
+  generated = false,
 ): GameWorld {
   return {
     campaign: {
@@ -154,6 +159,8 @@ export function initialWorld(
     })),
     assignments: [],
     scheduledEvents: [],
+    ...(generated && { narrative: emptyNarrativeState() }),
+    relationships: structuredClone(seed.relationships),
     lastEventSeq: 0,
   }
 }

@@ -12,6 +12,10 @@ import {
   type CampaignDefinition,
 } from '../game/campaign-definition.ts'
 import { stableId } from '../game/model.ts'
+import {
+  futureEventProposal,
+  type FutureEventProposal,
+} from '../game/future-events.ts'
 import { type JobAttempt } from './finance.ts'
 import { StorageError } from './errors.ts'
 
@@ -24,6 +28,12 @@ type CreationJob = {
   lease_until: number | null
   checkpoint_json: string | null
   error: string | null
+}
+type DirectorAdvice = {
+  id: string
+  cause: number
+  opportunity?: string
+  proposal?: FutureEventProposal
 }
 
 export function createCampaignJobs(db: Database, clock: () => number) {
@@ -116,7 +126,10 @@ export function createCampaignJobs(db: Database, clock: () => number) {
         .immediate()
     },
 
-    finishDirector(attempt: JobAttempt, opportunity: string | null) {
+    finishDirector(
+      attempt: JobAttempt,
+      proposal: FutureEventProposal | string | null,
+    ) {
       db.prepare(
         `
         UPDATE campaign_jobs AS j SET status = CASE WHEN ? IS NOT NULL AND EXISTS (
@@ -129,15 +142,15 @@ export function createCampaignJobs(db: Database, clock: () => number) {
         WHERE id = ? AND attempt_no = ? AND status = 'pending' AND lease_until > ?
       `,
       ).run(
-        opportunity,
-        JSON.stringify(opportunity),
+        proposal === null ? null : 1,
+        JSON.stringify(proposal),
         attempt.jobId,
         attempt.attemptNo,
         clock(),
       )
     },
 
-    advice(campaignId: string, version: number) {
+    advice(campaignId: string, version: number): DirectorAdvice | undefined {
       const row = db
         .prepare<
           [string, number],
@@ -152,9 +165,12 @@ export function createCampaignJobs(db: Database, clock: () => number) {
         )
         .get(campaignId, version)
       if (!row) return undefined
-      const opportunity: unknown = JSON.parse(row.checkpoint_json)
-      return typeof opportunity === 'string'
-        ? { id: row.id, cause: row.trigger_seq, opportunity }
+      const value: unknown = JSON.parse(row.checkpoint_json)
+      const source = { id: row.id, cause: row.trigger_seq }
+      if (typeof value === 'string') return { ...source, opportunity: value }
+      const proposal = futureEventProposal.safeParse(value)
+      return proposal.success
+        ? { ...source, proposal: proposal.data }
         : undefined
     },
 

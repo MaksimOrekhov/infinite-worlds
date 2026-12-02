@@ -145,6 +145,13 @@ export const worldChangeSchema = z.discriminatedUnion('type', [
     originEventSeq: positive,
   }),
   z.strictObject({
+    type: z.literal('schedule.reschedule'),
+    id: idSchema,
+    previousTick: nonnegative,
+    dueTick: nonnegative,
+    eventSeq: positive,
+  }),
+  z.strictObject({
     type: z.literal('schedule.resolve'),
     id: idSchema,
     resolvedEventSeq: positive,

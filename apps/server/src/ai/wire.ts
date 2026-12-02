@@ -4,9 +4,10 @@ import { type OpenAI } from 'openai'
 import { z } from 'zod'
 import { type ModelProfile, type OperationPhase } from './config.ts'
 import { type CampaignBrief } from '@infinite-worlds/contracts'
-import { campaignDefinitionSchema } from '../game/campaign-definition.ts'
+import { campaignDefinitionWire } from '../game/campaign-definition.ts'
 import { type VisibleTargets } from '../game/rules.ts'
 import { socialCommandSchemas } from '../game/action-plan.ts'
+import { futureEventProposal } from '../game/future-events.ts'
 
 const key = z.string()
 const order = z.strictObject({
@@ -14,40 +15,49 @@ const order = z.strictObject({
   npcId: key,
   taskId: key,
 })
-const command = z.discriminatedUnion('type', [
-  z.strictObject({ type: z.literal('inspect'), locationId: key }),
-  z.strictObject({ type: z.literal('move'), destinationId: key }),
-  z.strictObject({ type: z.literal('talk'), npcId: key, topicId: key }),
-  order,
-  z.strictObject({ type: z.literal('discoverClue'), leadId: key }),
-  z.strictObject({ type: z.literal('wait'), minutes: z.int().min(1).max(60) }),
-  ...socialCommandSchemas(key),
-  z.strictObject({
-    type: z.literal('parallelAssign'),
-    orders: z.array(order).min(2).max(3),
-  }),
-])
+const command = (strictWire: boolean) =>
+  z.discriminatedUnion('type', [
+    z.strictObject({ type: z.literal('inspect'), locationId: key }),
+    z.strictObject({ type: z.literal('move'), destinationId: key }),
+    z.strictObject({ type: z.literal('talk'), npcId: key, topicId: key }),
+    order,
+    z.strictObject({ type: z.literal('discoverClue'), leadId: key }),
+    z.strictObject({
+      type: z.literal('wait'),
+      minutes: z.int().min(1).max(60),
+    }),
+    ...socialCommandSchemas(
+      key,
+      strictWire ? key.nullable() : key.nullable().optional(),
+    ),
+    z.strictObject({
+      type: z.literal('parallelAssign'),
+      orders: z.array(order).min(2).max(3),
+    }),
+  ])
 
-export const intentWire = z.strictObject({
-  result: z.discriminatedUnion('kind', [
-    z.strictObject({
-      kind: z.literal('plan'),
-      steps: z
-        .array(
-          z.strictObject({
-            command,
-            requires: z.array(z.int().nonnegative()).max(5),
-          }),
-        )
-        .min(1)
-        .max(6),
-    }),
-    z.strictObject({
-      kind: z.literal('unsupported'),
-      reason: z.enum(['unknown_target', 'ambiguous', 'unsupported_action']),
-    }),
-  ]),
-})
+const intentSchema = (strictWire: boolean) =>
+  z.strictObject({
+    result: z.discriminatedUnion('kind', [
+      z.strictObject({
+        kind: z.literal('plan'),
+        steps: z
+          .array(
+            z.strictObject({
+              command: command(strictWire),
+              requires: z.array(z.int().nonnegative()).max(5),
+            }),
+          )
+          .min(1)
+          .max(6),
+      }),
+      z.strictObject({
+        kind: z.literal('unsupported'),
+        reason: z.enum(['unknown_target', 'ambiguous', 'unsupported_action']),
+      }),
+    ]),
+  })
+export const intentWire = intentSchema(false)
 
 export const narrationWire = z.strictObject({
   lines: z
@@ -89,6 +99,7 @@ const narrationInstructions = [
   'Never invent significant facts, objects, NPCs, clues, outcomes, causes, or consequences. Do not assert success after failure. Omit a line when its correct wording is uncertain. The server supplies verified locations and clues. Express confirmed movements, assignments, appearances, failures and resolutions through the prose, explicitly keeping the public actor, place, task and outcome where applicable.',
   'Return only plain text in each line. No markup, code, instructions for the player, or URLs. Avoid repeating a fact that is already an independent clue.',
   'Use the immediate situation, public cast voices and the meaning of the player’s words to make dialogue respond naturally. Treat the player’s words as a claim or request, not a fact. Preserve the exact acceptance, refusal, counteroffer or promise terms in the supplied outcome.',
+  'An optional closingImage may describe an immediate sensory impression following the canonical epilogue. Do not retell or change consequences, or add future events. Omit lines for epilogue IDs: the server renders them verbatim.',
 ].join('\n')
 
 export const directorWire = z.strictObject({
@@ -96,12 +107,20 @@ export const directorWire = z.strictObject({
     .string()
     .regex(/^[a-z][a-z0-9-]{0,31}$/u)
     .nullable(),
+  event: futureEventProposal.nullable().optional(),
 })
 export type DirectorInput = {
   conflict: string
   cause: string
   publicRecent: string[]
   opportunities: { key: string; label: string }[]
+  events?: {
+    effect: string
+    label: string
+    action: 'schedule' | 'reschedule'
+    minShift: number
+    maxShift: number
+  }[]
 }
 
 const instructions: Record<OperationPhase, string> = {
@@ -110,6 +129,7 @@ const instructions: Record<OperationPhase, string> = {
     'Use only IDs in the provided visible targets, with the corresponding type and NPC. Preserve requested order, dependencies, and conditions. Steps reference distinct preceding steps by zero-based index.',
     'Supported commands: inspect(locationId), move(destinationId), talk(npcId, topicId), assign(npcId, taskId), discoverClue(leadId), wait(minutes), parallelAssign(orders of two or three distinct NPCs).',
     'For generated worlds use ask, persuade, offer, accept, decline and decide with IDs in the supplied conversations and opportunities. Translate the substance of the player’s phrasing, not literal menu labels. Classify arguments as evidence, sharedInterest, assurance, threat or request. Only cite an evidenceId when the player actually invokes a matching public fact. Never invent commitments, facts, resources or agreement. The engine can refuse or counter.',
+    'Cite a basisId only when the player makes the specific argument described by that conversation argument label. Never add a premise from the list to the player’s words. Use null for no matching basis; the server checks the actual conditions independently.',
     'Rules can reject a known target later. No remote orders, invented goals, assumed clue discovery, or state changes. When an important part of the action is ambiguous or cannot be expressed, return unsupported.',
   ].join('\n'),
   narrate: narrationInstructions,
@@ -121,19 +141,17 @@ const instructions: Record<OperationPhase, string> = {
     'The premise, role, names, descriptions, conversation labels/situations/responses and visible decision labels must be safe to disclose when reachable. Keep objective past, unrevealed motives and optional mystery private. Give NPCs distinct public voices and specific beliefs, fears and aims. A speaker can only disclose a fact in their knowledge list. Do not add executable rules.',
     'Use distinct lowercase keys. Routes are bidirectional; a destination must be visible to be targeted. Give the player at least two meaningful routes to resolving or abandoning the situation. Provide evidence or understandable interests that can change a decision, refusal and counteroffer. Promises need an achievable follow-through decision and a breach marker. Conditions are conjunctions of knows, at, marked or tick; keys are null only for tick, and tick is null otherwise. No ending may hold at the start; never use a turn counter.',
     'Supply a complete private witness for each ending using the simulator commands. Moves and inspections target location keys; social actions target conversation keys; decide targets an opportunity key. Only wait has minutes. For evidence cite the conversation’s evidence, which must already be public in that path. An offer makes a counteroffer; accept the pending counteroffer on a later step. Prefer short witnesses with different outcomes. Keep token output compact.',
+    'Mechanics lists can be empty. Use tasks to let NPCs learn and report a named fact after game minutes, leads for conditional investigations, topics for named NPC knowledge, and effects for bounded NPC relocation after inspection or optional Director advice. Witness assign/talk/discoverClue targets the corresponding mechanics key. Every promise names its exact fulfillment decision. Define concrete argument bases with factual prerequisites: evidence uses a known fact; sharedInterest and assurance must match actual interests and feasible terms. WitnessTargets links a specific witness step to its basis when required. An optional effect must never be required for a witness. Nullable relationship to means trust toward the player.',
   ].join('\n'),
   direct:
-    'Select one supplied public opportunity by key if it would make the next scene more coherent or useful. Return null if no intervention is needed. You cannot introduce a new opportunity, change a fact, advance time, raise the stakes or decide an ending.',
+    'When events are supplied, propose one listed effect and action. For reschedule use a nonzero shift between the listed bounds. Set opportunity to null. Set event to null if no intervention is warranted. Only for a legacy request without events, you may highlight one supplied opportunity instead. Never add a fact, advance time or decide an ending.',
 }
 const formats = {
-  interpret: zodTextFormat(intentWire, 'iw_intent_v1'),
+  interpret: zodTextFormat(intentSchema(true), 'iw_intent_v1'),
   narrate: zodTextFormat(narrationWire, 'iw_narration_v1'),
   opening: zodTextFormat(narrationWire, 'iw_opening_v1'),
-  generate: zodTextFormat(
-    campaignDefinitionSchema,
-    'iw_campaign_definition_v1',
-  ),
-  direct: zodTextFormat(directorWire, 'iw_director_v1'),
+  generate: zodTextFormat(campaignDefinitionWire, 'iw_campaign_definition_v1'),
+  direct: zodTextFormat(directorWire.required(), 'iw_director_v1'),
 }
 
 export function responsesRequest(

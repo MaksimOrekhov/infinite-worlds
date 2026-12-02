@@ -23,7 +23,7 @@ export function validatePlayableCampaign(
     id,
     scene: { title: definition.title, blocks: [], choices: [] },
   }
-  const initial = initialWorld(seed)
+  const initial = initialWorld(seed, true)
   if (
     definition.endings.some(({ conditions }) =>
       meetsConditions(initial, conditions),
@@ -60,7 +60,29 @@ export function validatePlayableCampaign(
             type: 'decide',
             opportunityId: campaignEntity(id, 'opportunity', target),
           }
-        else {
+        else if (action === 'discoverClue') {
+          command = { type: action, leadId: campaignEntity(id, 'lead', target) }
+        } else if (action === 'assign' || action === 'talk') {
+          const item = (
+            action === 'assign'
+              ? definition.mechanics?.tasks
+              : definition.mechanics?.topics
+          )?.find(({ key }) => key === target)
+          if (!item) throw new Error('Unknown witness task or topic')
+          const npcId = campaignEntity(id, 'npc', item.npc)
+          command =
+            action === 'assign'
+              ? {
+                  type: action,
+                  npcId,
+                  taskId: campaignEntity(id, 'task', target),
+                }
+              : {
+                  type: action,
+                  npcId,
+                  topicId: campaignEntity(id, 'topic', target),
+                }
+        } else {
           const topic = definition.conversations.find(
             ({ key }) => key === target,
           )
@@ -71,14 +93,27 @@ export function validatePlayableCampaign(
           }
           if (action === 'offer' || action === 'persuade') {
             if (!argument) throw new Error('Missing witness argument')
+            const basisKey = definition.mechanics?.witnessTargets.find(
+              ({ witness, step: selected }) =>
+                witness === index && selected === step,
+            )?.basis
+            const basis = definition.mechanics?.arguments.find(
+              ({ key }) => key === basisKey,
+            )
+            const evidence = definition.mechanics
+              ? basis?.requires.find(({ kind }) => kind === 'knows')?.key
+              : topic.evidence
             command = {
               type: action,
               ...refs,
               argument,
               evidenceId:
-                argument === 'evidence' && topic.evidence
-                  ? campaignEntity(id, 'fact', topic.evidence)
+                argument === 'evidence' && evidence
+                  ? campaignEntity(id, 'fact', evidence)
                   : null,
+              ...(basisKey && {
+                basisId: campaignEntity(id, 'argument', basisKey),
+              }),
             }
           } else command = { type: action, ...refs }
         }

@@ -52,6 +52,12 @@ export function preparePublicNarration(
     ...facts
       .filter(({ id }) => !knownFacts.has(id))
       .map(({ statement }) => statement),
+    ...(generated?.definition.facts
+      .filter(
+        ({ key }) =>
+          !knownFacts.has(campaignEntity(world.campaign.id, 'fact', key)),
+      )
+      .map(({ disclosure }) => disclosure) ?? []),
   ].filter((phrase) => phrase.trim().length >= 3)
   const normalize = (value: string) => value.normalize('NFC').toLowerCase()
   const shareable = (value: string) =>
@@ -82,6 +88,12 @@ export function preparePublicNarration(
     ]
   })
   const playerAction = generated?.playerAction?.slice(0, 900).trim()
+  const ending = plan.outcomes.filter(
+    ({ kind }) => kind === 'epilogue' || kind === 'closingImage',
+  )
+  const ordinary = plan.outcomes.filter(
+    ({ kind }) => kind !== 'epilogue' && kind !== 'closingImage',
+  )
 
   return {
     input: {
@@ -91,9 +103,8 @@ export function preparePublicNarration(
         ...(cast?.length && { cast }),
         ...(playerAction && shareable(playerAction) && { playerAction }),
       },
-      outcomes: plan.outcomes
-        .slice(0, 40)
-        .map(({ id, kind, required, templates, reference }) => ({
+      outcomes: [...ordinary.slice(0, 40 - ending.length), ...ending].map(
+        ({ id, kind, required, templates, reference }) => ({
           id,
           kind,
           required,
@@ -105,7 +116,8 @@ export function preparePublicNarration(
                 )?.name,
               }
             : {}),
-        })),
+        }),
+      ),
     },
     render(draft: CreativeDraft) {
       const result = creativeNarration(

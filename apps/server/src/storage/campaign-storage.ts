@@ -786,26 +786,55 @@ export function openCampaignStorage(
                 expectedVersion,
                 commit.directorAdviceId,
               )
-              tx.insert(worldEvents)
-                .values({
-                  campaignId,
-                  turnId,
-                  seq: ++seq,
-                  gameTick: commit.gameTick,
-                  type: 'director.highlighted',
-                  payload: { opportunity: advice.opportunity },
-                  causeEventSeq: advice.cause,
-                })
-                .run()
+              const proposal = advice.proposal
+              if (proposal) {
+                if (
+                  !commit.events.some(
+                    ({ type, causeEventSeq, payload }) =>
+                      type === 'director.' + proposal.action &&
+                      causeEventSeq === advice.cause &&
+                      JSON.stringify(payload) === JSON.stringify(proposal),
+                  )
+                )
+                  throw new StorageError('invalid_change')
+              } else
+                tx.insert(worldEvents)
+                  .values({
+                    campaignId,
+                    turnId,
+                    seq: ++seq,
+                    gameTick: commit.gameTick,
+                    type: 'director.highlighted',
+                    payload: { opportunity: advice.opportunity },
+                    causeEventSeq: advice.cause,
+                  })
+                  .run()
             }
             const turnEvents = { first: previousEventSeq + 1, last: seq }
             if (commit.narrative) {
-              const { markers, offers, promises } = commit.narrative
+              const {
+                markers,
+                offers,
+                promises,
+                decisions,
+                directed,
+                threats,
+                commitments,
+              } = commit.narrative
               if (
                 [
                   ...Object.values(markers),
                   ...Object.values(offers).map(({ eventSeq }) => eventSeq),
                   ...Object.values(promises).map(({ eventSeq }) => eventSeq),
+                  ...Object.values(decisions ?? {}),
+                  ...Object.values(directed ?? {}),
+                  ...Object.values(threats ?? {}),
+                  ...Object.values(commitments ?? {}).flatMap(
+                    ({ eventSeq, resolvedSeq }) =>
+                      resolvedSeq === null
+                        ? [eventSeq]
+                        : [eventSeq, resolvedSeq],
+                  ),
                 ].some((reference) => reference > seq)
               )
                 throw new StorageError('invalid_change')
@@ -824,6 +853,7 @@ export function openCampaignStorage(
                     'promise.kept',
                     'promise.broken',
                     'fact.disclosed',
+                    'assignment.completed',
                   ].includes(type),
                 )
                 if (trigger !== -1)

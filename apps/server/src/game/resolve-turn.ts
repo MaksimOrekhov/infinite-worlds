@@ -14,12 +14,18 @@ import {
 } from './model.ts'
 import {
   campaignConversation,
+  canMakePromise,
   conflictResolved,
+  fulfillsPromise,
   mayExecute,
   validateTargets,
 } from './rules.ts'
 import { campaignEntity, meetsConditions } from './compiled-campaign.ts'
 import { emptyNarrativeState } from './campaign-definition.ts'
+import {
+  permitsFutureEvent,
+  type FutureEventProposal,
+} from './future-events.ts'
 import { type TurnCommit, type WorldChange } from '../storage/contracts.ts'
 
 type StepResult = 'success' | 'failure' | 'partial' | 'skipped'
@@ -38,6 +44,7 @@ type OutcomeKind =
   | 'npcDied'
   | 'description'
   | 'epilogue'
+  | 'closingImage'
   | 'skipped'
 type Presented = { visibility: 'required' | 'optional' } & (
   | { kind: OutcomeKind; detail?: string }
@@ -73,6 +80,7 @@ export function resolveTurn(
   scenario: Scenario,
   input: ActionPlan,
   turnId: string,
+  advice?: { proposal: FutureEventProposal; cause: number },
 ) {
   const validated = actionPlanSchema.safeParse(input)
   if (!validated.success) throw new GameError('invalid_provider_response')
@@ -266,6 +274,64 @@ export function resolveTurn(
     }
   }
 
+  function schedule(effectKey: string, delay: number, cause: number) {
+    const id = stableId(turnId, `schedule:${world.lastEventSeq + 1}`)
+    const dueTick = world.campaign.gameTick + delay
+    const originEventSeq = record(
+      'scheduled.created',
+      { scheduledId: id, dueTick },
+      cause,
+    )
+    world.scheduledEvents.push({
+      id,
+      effectKey,
+      dueTick,
+      originEventSeq,
+      resolvedEventSeq: null,
+    })
+    changes.push({
+      type: 'schedule.create',
+      id,
+      effectKey,
+      dueTick,
+      originEventSeq,
+    })
+  }
+
+  function applyAdvice() {
+    if (
+      !advice ||
+      !world.narrative ||
+      advice.cause > snapshot.lastEventSeq ||
+      !permitsFutureEvent(world, scenario, advice.proposal)
+    )
+      return false
+    const { proposal, cause } = advice
+    const seq = record('director.' + proposal.action, proposal, cause)
+    const directed = (world.narrative.directed ??= {})
+    directed[proposal.effect] = seq
+    if (proposal.action === 'schedule') {
+      const effect = scenario.effects.find(
+        ({ key }) => key === proposal.effect,
+      )!
+      schedule(effect.key, effect.delay, seq)
+    } else {
+      const item = world.scheduledEvents.find(
+        ({ effectKey }) => effectKey === proposal.effect,
+      )!
+      const previousTick = item.dueTick
+      item.dueTick += proposal.shift
+      changes.push({
+        type: 'schedule.reschedule',
+        id: item.id,
+        previousTick,
+        dueTick: item.dueTick,
+        eventSeq: seq,
+      })
+    }
+    return true
+  }
+
   function mark(key: string | null, cause: number) {
     if (!key || !world.narrative || Object.hasOwn(world.narrative.markers, key))
       return
@@ -317,6 +383,12 @@ export function resolveTurn(
       mark(topic.breachMark, seq)
       adjustTrust(campaignEntity(world.campaign.id, 'npc', topic.npc), -12, seq)
       delete state.promises[topic.key]
+      const commitments = (state.commitments ??= {})
+      commitments[topic.key] = {
+        eventSeq: promise.eventSeq,
+        status: 'broken',
+        resolvedSeq: seq,
+      }
     }
   }
 
@@ -339,28 +411,39 @@ export function resolveTurn(
           a.item.dueTick - b.item.dueTick ||
           a.priority - b.priority ||
           compareIds(a.item.id, b.item.id),
-      )[0]
+      )
       const promiseTick = Math.min(
         Infinity,
         ...Object.values(world.narrative?.promises ?? {}).map(
           ({ dueTick }) => dueTick,
         ),
       )
-      if (promiseTick <= until && (!due || promiseTick <= due.item.dueTick)) {
-        world.campaign.gameTick = Math.max(world.campaign.gameTick, promiseTick)
-        expirePromises()
-        if (finish()) return
-        continue
-      }
-      if (!due) break
-      world.campaign.gameTick = Math.max(
-        world.campaign.gameTick,
-        due.item.dueTick,
+      const now = world.campaign.gameTick
+      const endingTick = Math.min(
+        Infinity,
+        ...(scenario.generated?.endings.flatMap(({ conditions }) =>
+          conditions.flatMap(({ tick }) =>
+            tick !== null && tick > now ? [tick] : [],
+          ),
+        ) ?? []),
       )
-      if (due.priority === 0) resolveScheduled(due.item)
-      else settleAssignment(due.item)
+      const boundary = Math.min(
+        until,
+        due[0]?.item.dueTick ?? Infinity,
+        promiseTick,
+        endingTick,
+      )
+      world.campaign.gameTick = Math.max(now, boundary)
+      // Resolve the entire boundary before evaluating outcomes. An action
+      // completes only if the boundary leaves the campaign active.
+      for (const { priority, item } of due) {
+        if (item.dueTick > world.campaign.gameTick) break
+        if (priority === 0) resolveScheduled(item)
+        else if (item.status === 'active') settleAssignment(item)
+      }
+      expirePromises()
+      if (finish() || boundary === until) return
     }
-    world.campaign.gameTick = until
   }
 
   function finish() {
@@ -375,16 +458,26 @@ export function resolveTurn(
     state.ending = ending.key
     const cause = Math.max(
       0,
-      ...ending.conditions.flatMap((condition) =>
-        condition.kind === 'marked' && condition.key !== null
-          ? [state.markers[condition.key] ?? 0]
-          : [],
-      ),
+      ...ending.conditions.map(({ kind, key }) => {
+        if (kind === 'marked' && key) return state.markers[key] ?? 0
+        if (kind === 'knows' && key) {
+          const factId = campaignEntity(world.campaign.id, 'fact', key)
+          return (
+            world.playerKnowledge.find((fact) => fact.factId === factId)
+              ?.learnedEventSeq ?? 0
+          )
+        }
+        return 0
+      }),
     )
-    const promises = Object.keys(state.promises)
-    for (const topic of promises) {
-      const active = state.promises[topic]
-      record('promise.closed', { topic }, active.eventSeq)
+    for (const [topic, active] of Object.entries(state.promises)) {
+      const closed = record('promise.closed', { topic }, active.eventSeq)
+      const commitments = (state.commitments ??= {})
+      commitments[topic] = {
+        eventSeq: active.eventSeq,
+        status: 'closed',
+        resolvedSeq: closed,
+      }
       delete state.promises[topic]
     }
     state.offers = {}
@@ -408,6 +501,7 @@ export function resolveTurn(
           broken: 'promise broken',
           accepted: 'agreement reached',
           closed: 'remaining commitment closed',
+          openThread: 'Unresolved at the ending: ',
         }
       : {
           epilogue: 'Эпилог. ',
@@ -416,34 +510,43 @@ export function resolveTurn(
           broken: 'обещание нарушено',
           accepted: 'договорённость принята',
           closed: 'оставшееся обязательство закрыто',
+          openThread: 'К финалу осталось открытым: ',
         }
     const settled = definition.conversations.flatMap((topic) => {
+      const status = state.commitments?.[topic.key]?.status
       const stateOfPromise =
-        topic.followThrough && Object.hasOwn(state.markers, topic.followThrough)
-          ? wording.kept
-          : topic.breachMark && Object.hasOwn(state.markers, topic.breachMark)
-            ? wording.broken
-            : promises.includes(topic.key)
-              ? wording.closed
-              : Object.hasOwn(state.markers, topic.successMark)
-                ? wording.accepted
-                : undefined
+        status === 'agreed'
+          ? wording.accepted
+          : status && status !== 'pending'
+            ? wording[status]
+            : undefined
       if (!stateOfPromise) return []
       const id = campaignEntity(world.campaign.id, 'npc', topic.npc)
       const actor = world.npcs.find((npc) => npc.id === id && npc.knownToPlayer)
       return actor ? [`${actor.name} — ${topic.label}: ${stateOfPromise}.`] : []
     })
     const decisions = definition.opportunities
-      .filter(({ settles }) => Object.hasOwn(state.markers, settles))
+      .filter(({ key }) => Object.hasOwn(state.decisions ?? {}, key))
       .map(({ label }) => label)
     const closure = [
       wording.epilogue + ending.title + '. ' + ending.consequence,
       ...closedThreads.map(({ consequences }) => consequences),
+      ...definition.threads
+        .filter(
+          ({ resolvesWith }) => !Object.hasOwn(state.markers, resolvesWith),
+        )
+        .map(({ title }) => wording.openThread + title + '.'),
       ...(decisions.length
         ? [wording.decisions + decisions.join(', ') + '.']
         : []),
       ...settled,
-    ].join(' ')
+    ]
+    record('epilogue.image', {}, cause || null, {
+      visibility: 'optional',
+      kind: 'closingImage',
+      detail:
+        'A final sensory impression of the present place. No new events or consequences.',
+    })
     record(
       'campaign.ended',
       { ending: ending.key, kind: ending.kind },
@@ -451,7 +554,7 @@ export function resolveTurn(
       {
         visibility: 'required',
         kind: 'epilogue',
-        detail: closure,
+        detail: closure.join(' '),
       },
     )
     return true
@@ -507,6 +610,7 @@ export function resolveTurn(
         command.orders.filter((order) => mayExecute(order, world, scenario)),
       )
       if (eligible.size > 0) advance(duration.assign)
+      if (world.narrative?.ending) return 'skipped'
       let accepted = 0
       for (const order of command.orders) {
         if (eligible.has(order) && mayExecute(order, world, scenario)) {
@@ -562,27 +666,29 @@ export function resolveTurn(
             )
             if (!effect || effect.delay <= 0)
               throw new GameError('unsupported_campaign')
-            const id = stableId(turnId, `schedule:${world.lastEventSeq + 1}`)
-            const originEventSeq = record(
-              'scheduled.created',
-              { scheduledId: id },
-              seq,
-            )
-            const dueTick = world.campaign.gameTick + effect.delay
-            world.scheduledEvents.push({
-              id,
-              effectKey: effect.key,
-              dueTick,
-              originEventSeq,
-              resolvedEventSeq: null,
-            })
-            changes.push({
-              type: 'schedule.create',
-              id,
-              effectKey: effect.key,
-              dueTick,
-              originEventSeq,
-            })
+            schedule(effect.key, effect.delay, seq)
+          }
+          for (const effect of scenario.generated?.mechanics?.effects ?? []) {
+            if (
+              effect.afterInspection &&
+              campaignEntity(
+                world.campaign.id,
+                'fact',
+                effect.afterInspection,
+              ) === entry.factId &&
+              meetsConditions(world, effect.requires)
+            ) {
+              const actor = world.npcs.find(
+                ({ id }) =>
+                  id === campaignEntity(world.campaign.id, 'npc', effect.npc),
+              )
+              if (
+                actor?.status === 'active' &&
+                actor.locationId ===
+                  campaignEntity(world.campaign.id, 'location', effect.from)
+              )
+                schedule(effect.key, effect.delay, seq)
+            }
           }
         }
         break
@@ -641,7 +747,11 @@ export function resolveTurn(
               npcId,
               action: command.type,
               ...('argument' in command
-                ? { argument: command.argument, evidence: command.evidenceId }
+                ? {
+                    argument: command.argument,
+                    evidence: command.evidenceId,
+                    basis: command.basisId ?? null,
+                  }
                 : {}),
             },
             cause,
@@ -680,12 +790,23 @@ export function resolveTurn(
             )
             return 'failure'
           }
+          if (!canMakePromise(world, scenario, topic)) {
+            const seq = speak('refuse', topic.refuses, offered.eventSeq)
+            mark(topic.refusedMark, seq)
+            return 'failure'
+          }
           const seq = speak(
             'accept',
             topic.accepts + ' ' + topic.terms,
             offered.eventSeq,
           )
           mark(topic.successMark, seq)
+          const commitments = (state.commitments ??= {})
+          commitments[topic.key] = {
+            eventSeq: seq,
+            status: topic.promiseMinutes === null ? 'agreed' : 'pending',
+            resolvedSeq: null,
+          }
           if (topic.promiseMinutes !== null)
             state.promises[topic.key] = {
               eventSeq: seq,
@@ -699,24 +820,67 @@ export function resolveTurn(
             ({ sourceNpcId, targetNpcId }) =>
               sourceNpcId === npcId && targetNpcId === null,
           )?.trust ?? 0
-        const supported =
+        const definition = scenario.generated!
+        const basis = definition.mechanics?.arguments.find(
+          ({ key, conversation, kind }) =>
+            conversation === topic.key &&
+            kind === command.argument &&
+            campaignEntity(world.campaign.id, 'argument', key) ===
+              command.basisId,
+        )
+        const validBasis = basis && meetsConditions(world, basis.requires)
+        const validEvidence =
           command.argument !== 'evidence' ||
-          (topic.evidence !== null &&
-            command.evidenceId ===
-              campaignEntity(world.campaign.id, 'fact', topic.evidence))
-        if (command.argument === 'threat' || trust < -20 || !supported) {
+          (definition.mechanics
+            ? validBasis &&
+              basis.requires.some(
+                ({ kind, key }) =>
+                  kind === 'knows' &&
+                  key !== null &&
+                  campaignEntity(world.campaign.id, 'fact', key) ===
+                    command.evidenceId,
+              )
+            : topic.evidence !== null &&
+              command.evidenceId ===
+                campaignEntity(world.campaign.id, 'fact', topic.evidence))
+        const unsupported =
+          !validEvidence ||
+          (definition.mechanics &&
+            ['sharedInterest', 'assurance'].includes(command.argument) &&
+            !validBasis)
+        if (
+          command.argument === 'threat' ||
+          trust < -20 ||
+          unsupported ||
+          (command.argument === 'assurance' &&
+            !canMakePromise(world, scenario, topic))
+        ) {
           const seq = speak('refuse', topic.refuses)
           mark(topic.refusedMark, seq)
-          if (command.argument === 'threat') adjustTrust(npcId, -8, seq)
+          const threats = (state.threats ??= {})
+          if (
+            command.argument === 'threat' &&
+            !Object.hasOwn(threats, topic.key)
+          ) {
+            threats[topic.key] = seq
+            adjustTrust(npcId, -8, seq)
+          }
           return 'failure'
         }
         if (
           command.type === 'persuade' &&
           command.argument !== 'assurance' &&
+          (!definition.mechanics || validBasis) &&
           topic.preferredArguments.includes(command.argument)
         ) {
           const seq = speak('accept', topic.accepts)
           mark(topic.successMark, seq)
+          const commitments = (state.commitments ??= {})
+          commitments[topic.key] = {
+            eventSeq: seq,
+            status: 'agreed',
+            resolvedSeq: null,
+          }
           adjustTrust(npcId, 7, seq)
           break
         }
@@ -735,13 +899,17 @@ export function resolveTurn(
           kind: 'description',
           detail: item.label + '.',
         })
+        const state = world.narrative!
+        const decisions = (state.decisions ??= {})
+        decisions[item.key] = seq
         mark(item.settles, seq)
         for (const topic of scenario.generated!.conversations) {
-          const promise = world.narrative?.promises[topic.key]
-          if (!promise || topic.followThrough !== item.settles) continue
+          const promise = state.promises[topic.key]
+          if (!promise || !fulfillsPromise(scenario.generated!, topic, item))
+            continue
           const fulfilled = record(
             'promise.kept',
-            { topic: topic.key },
+            { topic: topic.key, decision: item.key, decisionSeq: seq },
             promise.eventSeq,
             {
               visibility: 'required',
@@ -749,7 +917,13 @@ export function resolveTurn(
               detail: 'Обещание выполнено. ' + topic.terms,
             },
           )
-          delete world.narrative!.promises[topic.key]
+          delete state.promises[topic.key]
+          const commitments = (state.commitments ??= {})
+          commitments[topic.key] = {
+            eventSeq: promise.eventSeq,
+            status: 'kept',
+            resolvedSeq: fulfilled,
+          }
           adjustTrust(
             campaignEntity(world.campaign.id, 'npc', topic.npc),
             10,
@@ -776,9 +950,10 @@ export function resolveTurn(
     }
   }
   finish()
+  const appliedAdvice = applyAdvice()
 
   world.campaign.worldVersion++
-  return { world, events, changes, outcomes, steps }
+  return { world, events, changes, outcomes, steps, appliedAdvice }
 }
 
 function compareIds(a: string, b: string) {

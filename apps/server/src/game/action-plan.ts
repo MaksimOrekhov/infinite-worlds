@@ -8,13 +8,15 @@ const assign = z.strictObject({
   taskId: id,
 })
 
-export function socialCommandSchemas<T extends z.ZodType<string>>(
-  identifier: T,
-) {
+export function socialCommandSchemas<
+  T extends z.ZodType<string>,
+  B extends z.ZodType<string | null | undefined>,
+>(identifier: T, basisId: B) {
   const topic = { npcId: identifier, topicId: identifier }
   const argument = {
     argument: z.enum(argumentKinds),
     evidenceId: identifier.nullable(),
+    basisId,
   }
   return [
     z.strictObject({ type: z.literal('ask'), ...topic }),
@@ -33,7 +35,7 @@ const command = z.discriminatedUnion('type', [
   assign,
   z.strictObject({ type: z.literal('discoverClue'), leadId: id }),
   z.strictObject({ type: z.literal('wait'), minutes: z.int().min(1).max(60) }),
-  ...socialCommandSchemas(id),
+  ...socialCommandSchemas(id, id.nullable().optional()),
   z.strictObject({
     type: z.literal('parallelAssign'),
     orders: z.array(assign).min(2).max(3),

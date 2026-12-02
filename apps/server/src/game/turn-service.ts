@@ -25,6 +25,7 @@ import { StorageError } from '../storage/errors.ts'
 import { findScenario } from './fixtures.ts'
 import { campaignEntity, compileCampaign } from './compiled-campaign.ts'
 import { GameError } from './game-error.ts'
+import { futureEventOptions } from './future-events.ts'
 import { initialWorld, type GameWorld } from './model.ts'
 import {
   mockNarrative,
@@ -172,11 +173,16 @@ export function createTurnService(
       campaignId: string,
       request: TurnRequest,
     ): Promise<TurnStatus> {
-      const deadline =
-        clock() + (config?.deadlineMs ?? settings.deadlineMs ?? 10_000)
       if (shutdown.signal.aborted) throw new GameError('temporary')
       const storage = getStorage()
       if (config) storage.finance.recover()
+      const deadline =
+        clock() +
+        (config?.deadlineMs ?? settings.deadlineMs ?? 10_000) +
+        (config?.budget.work &&
+        storage.finance.waitingForDirector(config.budget)
+          ? config.callMs
+          : 0)
       let funded: FundedTurn | undefined
       const leaseMs = config?.leaseMs ?? settings.leaseMs ?? 15_000
       const initialLease = config
@@ -319,7 +325,16 @@ export function createTurnService(
           publish('checking')
           checkDeadline()
           publish('simulating')
-          const result = resolveTurn(world, scenario, plan, attempt.turnId)
+          const advice = snapshot.advice
+          const result = resolveTurn(
+            world,
+            scenario,
+            plan,
+            attempt.turnId,
+            advice && 'proposal' in advice && advice.proposal
+              ? { cause: advice.cause, proposal: advice.proposal }
+              : undefined,
+          )
           const locationId = result.world.campaign.playerLocationId
           checkDeadline()
           publish('narrating')
@@ -369,11 +384,9 @@ export function createTurnService(
             if (locationId) blocks.unshift({ type: 'location', locationId })
           }
           const { choices, choicePlans } = sceneChoices(result.world, scenario)
-          const advice = !result.world.narrative?.ending
-            ? snapshot.advice
-            : undefined
           const suggested =
-            advice &&
+            !result.world.narrative?.ending &&
+            advice?.opportunity &&
             campaignEntity(campaignId, 'opportunity', advice.opportunity)
           const suggestedChoice =
             suggested &&
@@ -410,8 +423,15 @@ export function createTurnService(
               gameTick: result.world.campaign.gameTick,
               narrative: result.world.narrative,
               directorAdviceId:
-                suggestedChoice && advice ? advice.id : undefined,
-              enableDirector: Boolean(settings.direct && config?.budget.work),
+                result.appliedAdvice || suggestedChoice
+                  ? advice?.id
+                  : undefined,
+              enableDirector: Boolean(
+                settings.direct &&
+                config?.budget.work &&
+                (!scenario.generated?.mechanics ||
+                  futureEventOptions(result.world, scenario).length),
+              ),
               events: result.events,
               changes: result.changes,
               scene,

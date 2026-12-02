@@ -19,7 +19,90 @@ export const argumentKinds = [
 ] as const
 const argument = z.enum(argumentKinds)
 
-export const campaignDefinitionSchema = z.strictObject({
+const mechanicsSchema = z.strictObject({
+  tasks: z
+    .array(
+      z.strictObject({
+        key,
+        npc: key,
+        location: key,
+        label,
+        fact: key,
+        minutes: z.int().min(2).max(40),
+        requires: z.array(condition).max(3),
+      }),
+    )
+    .max(6),
+  leads: z
+    .array(
+      z.strictObject({
+        key,
+        location: key,
+        label,
+        fact: key,
+        requires: z.array(condition).max(3),
+      }),
+    )
+    .max(6),
+  topics: z
+    .array(
+      z.strictObject({
+        key,
+        npc: key,
+        label,
+        fact: key,
+        reply: text,
+        requires: z.array(condition).max(3),
+      }),
+    )
+    .max(6),
+  effects: z
+    .array(
+      z.strictObject({
+        key,
+        npc: key,
+        from: key,
+        to: key,
+        label,
+        afterInspection: key.nullable(),
+        delay: z.int().min(2).max(40),
+        shift: z.int().min(0).max(8),
+        director: z.boolean(),
+        requires: z.array(condition).max(3),
+      }),
+    )
+    .max(4),
+  arguments: z
+    .array(
+      z.strictObject({
+        key,
+        conversation: key,
+        kind: argument,
+        label,
+        requires: z.array(condition).min(1).max(3),
+      }),
+    )
+    .max(12),
+  fulfillment: z
+    .array(
+      z.strictObject({
+        conversation: key,
+        decision: key,
+      }),
+    )
+    .max(8),
+  witnessTargets: z
+    .array(
+      z.strictObject({
+        witness: z.int().min(0).max(4),
+        step: z.int().min(0).max(29),
+        basis: key,
+      }),
+    )
+    .max(15),
+})
+
+const definitionFields = {
   version: z.literal(1),
   title: label,
   setting: label,
@@ -74,7 +157,7 @@ export const campaignDefinitionSchema = z.strictObject({
     .array(
       z.strictObject({
         from: key,
-        to: key,
+        to: key.nullable(),
         trust: z.int().min(-100).max(100),
         reason: text,
       }),
@@ -167,6 +250,9 @@ export const campaignDefinitionSchema = z.strictObject({
                 'decline',
                 'decide',
                 'wait',
+                'assign',
+                'talk',
+                'discoverClue',
               ]),
               target: key.nullable(),
               argument: argument.nullable(),
@@ -179,20 +265,47 @@ export const campaignDefinitionSchema = z.strictObject({
     )
     .min(2)
     .max(5),
+}
+
+export const campaignDefinitionWire = z.strictObject({
+  ...definitionFields,
+  mechanics: mechanicsSchema,
+})
+export const campaignDefinitionSchema = z.strictObject({
+  ...definitionFields,
+  mechanics: mechanicsSchema.optional(),
 })
 
 export type CampaignDefinition = z.infer<typeof campaignDefinitionSchema>
 export type ArgumentKind = (typeof argumentKinds)[number]
 
+const commitmentSchema = z.strictObject({
+  eventSeq: z.int().positive(),
+  status: z.enum(['agreed', 'pending', 'kept', 'broken', 'closed']),
+  resolvedSeq: z.int().positive().nullable(),
+})
 export type NarrativeState = {
   markers: Record<string, number>
   offers: Record<string, { eventSeq: number }>
   promises: Record<string, { eventSeq: number; dueTick: number }>
   ending: string | null
+  commitments?: Record<string, z.infer<typeof commitmentSchema>>
+  decisions?: Record<string, number>
+  directed?: Record<string, number>
+  threats?: Record<string, number>
 }
 
 export function emptyNarrativeState(): NarrativeState {
-  return { markers: {}, offers: {}, promises: {}, ending: null }
+  return {
+    markers: {},
+    offers: {},
+    promises: {},
+    ending: null,
+    commitments: {},
+    decisions: {},
+    directed: {},
+    threats: {},
+  }
 }
 
 export const narrativeStateSchema = z.strictObject({
@@ -206,6 +319,10 @@ export const narrativeStateSchema = z.strictObject({
     }),
   ),
   ending: key.nullable(),
+  commitments: z.record(key, commitmentSchema).optional(),
+  decisions: z.record(key, z.int().positive()).optional(),
+  directed: z.record(key, z.int().positive()).optional(),
+  threats: z.record(key, z.int().positive()).optional(),
 })
 
 // Definition references use scoped keys. The compiler allocates the public UUIDs.
@@ -223,15 +340,25 @@ export function checkDefinitionReferences(definition: CampaignDefinition) {
   const facts = indexed(definition.facts.map(({ key }) => key))
   const npcs = indexed(definition.npcs.map(({ key }) => key))
   const markers = indexed(definition.markers)
-  indexed(definition.conversations.map(({ key }) => key))
+  const conversations = indexed(definition.conversations.map(({ key }) => key))
+  const mechanics = definition.mechanics
   indexed(definition.threads.map(({ key }) => key))
-  indexed(definition.opportunities.map(({ key }) => key))
+  const opportunities = indexed(definition.opportunities.map(({ key }) => key))
   const endings = indexed(definition.endings.map(({ key }) => key))
   const conditions = [
     ...definition.routes.map(({ requires }) => requires),
     ...definition.opportunities.map(({ requires }) => requires),
     ...definition.conversations.map(({ availableWhen }) => availableWhen),
     ...definition.endings.map(({ conditions }) => conditions),
+    ...(mechanics
+      ? [
+          ...mechanics.tasks,
+          ...mechanics.leads,
+          ...mechanics.topics,
+          ...mechanics.effects,
+          ...mechanics.arguments,
+        ].map(({ requires }) => requires)
+      : []),
   ].flat()
   for (const predicate of conditions) {
     if (
@@ -261,7 +388,9 @@ export function checkDefinitionReferences(definition: CampaignDefinition) {
     has(locations, npc.location)
     for (const fact of indexed(npc.knowledge)) has(facts, fact)
   }
-  indexed(definition.relationships.map(({ from, to }) => from + '/' + to))
+  indexed(
+    definition.relationships.map(({ from, to }) => from + '/' + (to ?? '')),
+  )
   for (const { from, to } of definition.relationships) {
     has(npcs, from)
     has(npcs, to)
@@ -314,31 +443,121 @@ export function checkDefinitionReferences(definition: CampaignDefinition) {
     has(markers, opportunity.settles)
   }
   for (const witness of definition.witnesses) has(endings, witness.ending)
+  if (mechanics) {
+    for (const group of [
+      mechanics.tasks,
+      mechanics.leads,
+      mechanics.topics,
+      mechanics.effects,
+      mechanics.arguments,
+    ])
+      indexed(group.map(({ key }) => key))
+    for (const task of mechanics.tasks) {
+      has(npcs, task.npc)
+      has(locations, task.location)
+      has(facts, task.fact)
+    }
+    for (const lead of mechanics.leads) {
+      has(locations, lead.location)
+      has(facts, lead.fact)
+    }
+    for (const topic of mechanics.topics) {
+      has(npcs, topic.npc)
+      has(facts, topic.fact)
+      if (
+        !definition.npcs
+          .find(({ key }) => key === topic.npc)
+          ?.knowledge.includes(topic.fact) &&
+        !mechanics.tasks.some(
+          ({ npc, fact }) => npc === topic.npc && fact === topic.fact,
+        )
+      )
+        throw new Error('Topic speaker has no source for the fact')
+    }
+    for (const effect of mechanics.effects) {
+      has(npcs, effect.npc)
+      has(locations, effect.from)
+      has(locations, effect.to)
+      if (
+        effect.from === effect.to ||
+        (!effect.director && !effect.afterInspection) ||
+        (effect.afterInspection &&
+          !definition.observations.some(
+            ({ fact }) => fact === effect.afterInspection,
+          )) ||
+        (!effect.director && effect.shift)
+      )
+        throw new Error('Invalid scheduled effect')
+    }
+    for (const basis of mechanics.arguments)
+      has(conversations, basis.conversation)
+    indexed(mechanics.fulfillment.map(({ conversation }) => conversation))
+    for (const { conversation, decision } of mechanics.fulfillment) {
+      has(conversations, conversation)
+      has(opportunities, decision)
+      const topic = definition.conversations.find(
+        ({ key }) => key === conversation,
+      )
+      if (
+        !topic?.followThrough ||
+        !definition.opportunities.some(
+          ({ key, settles }) =>
+            key === decision && settles === topic.followThrough,
+        )
+      )
+        throw new Error('Invalid promise fulfillment decision')
+    }
+    if (
+      definition.conversations.some(
+        ({ key, followThrough }) =>
+          followThrough &&
+          !mechanics.fulfillment.some(
+            ({ conversation }) => conversation === key,
+          ),
+      )
+    )
+      throw new Error('Every new promise needs a specific fulfillment decision')
+    indexed(
+      mechanics.witnessTargets.map(({ witness, step }) => witness + '/' + step),
+    )
+    for (const { witness, step, basis } of mechanics.witnessTargets) {
+      const move = definition.witnesses[witness]?.steps[step]
+      if (
+        !move ||
+        !['offer', 'persuade'].includes(move.action) ||
+        !mechanics.arguments.some(
+          ({ key, kind, conversation }) =>
+            key === basis &&
+            kind === move.argument &&
+            conversation === move.target,
+        )
+      )
+        throw new Error('Invalid witness argument basis')
+    }
+  }
   const normalize = (value: string) =>
     value.normalize('NFC').trim().toLowerCase()
   const hidden = [
     ...definition.facts
       .filter(({ initiallyKnown }) => !initiallyKnown)
-      .flatMap(({ statement, disclosure }) => [statement, disclosure]),
+      .flatMap(({ key, statement, disclosure }) => [
+        { owner: 'fact/' + key, value: statement },
+        { owner: 'fact/' + key, value: disclosure },
+      ]),
     ...definition.npcs
       .filter(({ visible }) => !visible)
-      .map(({ name }) => name),
+      .map(({ key, name }) => ({ owner: 'npc/' + key, value: name })),
     ...definition.locations
       .filter(({ visible }) => !visible)
-      .map(({ name }) => name),
+      .map(({ key, name }) => ({ owner: 'location/' + key, value: name })),
   ]
-    .map(normalize)
-    .filter((value) => value.length >= 3)
+    .map(({ owner, value }) => ({ owner, value: normalize(value) }))
+    .filter(({ value }) => value.length >= 3)
   const published = [
     definition.title,
+    definition.setting,
     definition.role,
     definition.premise,
-    ...definition.locations
-      .filter(({ visible }) => visible)
-      .flatMap(({ name, publicDescription }) => [name, publicDescription]),
-    ...definition.npcs
-      .filter(({ visible }) => visible)
-      .flatMap(({ name, voice, demeanor }) => [name, voice, demeanor]),
     ...definition.conversations.flatMap(
       ({ label, situation, counter, terms, accepts, refuses }) => [
         label,
@@ -350,17 +569,51 @@ export function checkDefinitionReferences(definition: CampaignDefinition) {
       ],
     ),
     ...definition.opportunities.map(({ label }) => label),
-    ...definition.threads.map(({ consequences }) => consequences),
+    ...definition.threads.flatMap(({ title, consequences }) => [
+      title,
+      consequences,
+    ]),
     ...definition.endings.flatMap(({ title, consequence }) => [
       title,
       consequence,
     ]),
+    ...(mechanics
+      ? [
+          ...mechanics.tasks,
+          ...mechanics.leads,
+          ...mechanics.topics,
+          ...mechanics.effects,
+          ...mechanics.arguments,
+        ].map(({ label }) => label)
+      : []),
+    ...(mechanics?.topics.map(({ reply }) => reply) ?? []),
+  ]
+  const fields: { value: string; owner?: string }[] = [
+    ...published.map((value) => ({ value })),
+    ...definition.facts.map(({ key, disclosure }) => ({
+      owner: 'fact/' + key,
+      value: disclosure,
+    })),
+    ...definition.locations.flatMap(({ key, name, publicDescription }) =>
+      [name, publicDescription].map((value) => ({
+        owner: 'location/' + key,
+        value,
+      })),
+    ),
+    ...definition.npcs.flatMap(({ key, name, voice, demeanor }) =>
+      [name, voice, demeanor].map((value) => ({ owner: 'npc/' + key, value })),
+    ),
   ]
   if (
-    published.some(
-      (value) =>
-        /[<>]|(?:https?:\/\/|javascript:|data:)/iu.test(value) ||
-        hidden.some((secret) => normalize(value).includes(secret)),
+    fields.some(
+      ({ value, owner }) =>
+        /[<>]|(?:https?:\/\/|www\.|javascript:|data:)|[\p{Cc}&&[^\n\t]]/iv.test(
+          value,
+        ) ||
+        hidden.some(
+          (secret) =>
+            secret.owner !== owner && normalize(value).includes(secret.value),
+        ),
     )
   )
     throw new Error('Public text contains a private phrase or markup')

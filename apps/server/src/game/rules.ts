@@ -2,6 +2,7 @@ import { type ActionPlan, type Command } from './action-plan.ts'
 import { GameError } from './game-error.ts'
 import { type GameWorld, type Scenario, stableId } from './model.ts'
 import { campaignEntity, meetsConditions } from './compiled-campaign.ts'
+import { type CampaignDefinition } from './campaign-definition.ts'
 
 type PlayerKnowledge = { playerKnowledge: readonly { factId: string }[] }
 
@@ -18,20 +19,26 @@ export function visibleTargets(world: GameWorld, scenario: Scenario) {
     .map(({ id, name }) => ({ id, name }))
   const topics = scenario.topics
     .filter(
-      ({ npcId, requires }) =>
+      ({ npcId, requires, conditions }) =>
         (!requires || knownByPlayer(world, requires)) &&
+        (!conditions || meetsConditions(world, conditions)) &&
         npcs.some(({ id }) => id === npcId),
     )
     .map(({ id, npcId, label }) => ({ id, npcId, label }))
   const tasks = scenario.tasks
     .filter(
-      ({ npcId, requires }) =>
+      ({ npcId, requires, conditions }) =>
         (!requires || knownByPlayer(world, requires)) &&
+        (!conditions || meetsConditions(world, conditions)) &&
         npcs.some(({ id }) => id === npcId),
     )
     .map(({ id, npcId, label }) => ({ id, npcId, label }))
   const leads = scenario.leads
-    .filter(({ requires }) => requires.every((id) => knownByPlayer(world, id)))
+    .filter(
+      ({ requires, conditions }) =>
+        requires.every((id) => knownByPlayer(world, id)) &&
+        (!conditions || meetsConditions(world, conditions)),
+    )
     .map(({ id, label }) => ({ id, label }))
   const generated = scenario.generated && {
     conversations: scenario.generated.conversations
@@ -48,6 +55,16 @@ export function visibleTargets(world: GameWorld, scenario: Scenario) {
         label: topic.label,
         situation: topic.situation,
         counterOffered: Object.hasOwn(world.narrative?.offers ?? {}, topic.key),
+        ...(scenario.generated?.mechanics && {
+          arguments: scenario.generated.mechanics.arguments
+            .filter(({ conversation }) => conversation === topic.key)
+            .map(({ key, kind, label, requires }) => ({
+              id: campaignEntity(world.campaign.id, 'argument', key),
+              kind,
+              label,
+              supported: meetsConditions(world, requires),
+            })),
+        }),
       })),
     opportunities: scenario.generated.opportunities
       .filter(
@@ -105,7 +122,12 @@ function hasTarget(command: Command, targets: VisibleTargets): boolean {
     case 'decline':
       return (
         targets.generated?.conversations.some(
-          ({ id, npcId }) => id === command.topicId && npcId === command.npcId,
+          ({ id, npcId, arguments: bases }) =>
+            id === command.topicId &&
+            npcId === command.npcId &&
+            (!('basisId' in command) ||
+              !command.basisId ||
+              bases?.some(({ id }) => id === command.basisId)),
         ) === true &&
         (!('evidenceId' in command) ||
           command.evidenceId === null ||
@@ -157,6 +179,7 @@ export function mayExecute(
         npc?.status === 'active' &&
         npc.locationId === here &&
         !!topic &&
+        (!topic.conditions || meetsConditions(world, topic.conditions)) &&
         world.npcKnowledge.some(
           ({ npcId, factId }) => npcId === npc.id && factId === topic.factId,
         )
@@ -171,17 +194,25 @@ export function mayExecute(
         npc?.status === 'active' &&
         npc.locationId === here &&
         task?.origin === here &&
+        (!task.conditions || meetsConditions(world, task.conditions)) &&
         !world.assignments.some(
-          ({ npcId, status }) => npcId === npc.id && status === 'active',
+          ({ npcId, status, taskKey }) =>
+            npcId === npc.id &&
+            (status === 'active' ||
+              (Boolean(scenario.generated) &&
+                status === 'completed' &&
+                taskKey === task.id)),
         )
       )
     }
     case 'discoverClue':
       return scenario.leads.some(
-        ({ id, locationId, requires }) =>
+        ({ id, locationId, requires, conditions, factId }) =>
           id === command.leadId &&
           locationId === here &&
-          requires.every((fact) => knownByPlayer(world, fact)),
+          requires.every((fact) => knownByPlayer(world, fact)) &&
+          (!conditions || meetsConditions(world, conditions)) &&
+          (!scenario.generated || !knownByPlayer(world, factId)),
       )
     case 'wait':
       return true
@@ -204,7 +235,12 @@ export function mayExecute(
         return Object.hasOwn(world.narrative?.offers ?? {}, topic.key)
       return (
         command.type === 'ask' ||
-        (!Object.hasOwn(world.narrative?.markers ?? {}, topic.successMark) &&
+        (!Object.hasOwn(world.narrative?.commitments ?? {}, topic.key) &&
+          (world.narrative?.commitments !== undefined ||
+            !Object.hasOwn(
+              world.narrative?.markers ?? {},
+              topic.successMark,
+            )) &&
           !Object.hasOwn(world.narrative?.offers ?? {}, topic.key))
       )
     }
@@ -215,6 +251,100 @@ export function mayExecute(
         ) === true
       )
   }
+}
+
+export function fulfillsPromise(
+  definition: CampaignDefinition,
+  topic: CampaignDefinition['conversations'][number],
+  item: CampaignDefinition['opportunities'][number],
+) {
+  return definition.mechanics
+    ? definition.mechanics.fulfillment.some(
+        ({ conversation, decision }) =>
+          conversation === topic.key && decision === item.key,
+      )
+    : item.settles === topic.followThrough
+}
+
+export function canMakePromise(
+  world: GameWorld,
+  scenario: Scenario,
+  topic: CampaignDefinition['conversations'][number],
+) {
+  if (topic.promiseMinutes === null) return true
+  const definition = scenario.generated!
+  const { id, playerLocationId, gameTick } = world.campaign
+  const deadline = gameTick + topic.promiseMinutes
+  const projected = {
+    ...world,
+    narrative: {
+      ...world.narrative!,
+      markers: {
+        ...world.narrative!.markers,
+        [topic.successMark]: world.lastEventSeq + 1,
+      },
+    },
+  }
+  const reachable = new Map([[playerLocationId, gameTick]])
+  const queue = [playerLocationId]
+  for (const place of queue) {
+    const time = reachable.get(place)!
+    for (const { from, to, conditions } of scenario.routes) {
+      const destination = from === place ? to : to === place ? from : null
+      if (
+        !destination ||
+        reachable.has(destination) ||
+        !world.locations.some(
+          ({ id, knownToPlayer }) => id === destination && knownToPlayer,
+        )
+      )
+        continue
+      if (
+        !meetsConditions(
+          {
+            ...projected,
+            campaign: {
+              ...world.campaign,
+              playerLocationId: place,
+              gameTick: time,
+            },
+          },
+          conditions ?? [],
+        )
+      )
+        continue
+      reachable.set(destination, time + 2)
+      queue.push(destination)
+    }
+  }
+  return definition.opportunities.some((item) => {
+    if (
+      !fulfillsPromise(definition, topic, item) ||
+      Object.hasOwn(projected.narrative.markers, item.settles)
+    )
+      return false
+    const place = campaignEntity(id, 'location', item.location)
+    const earliest = reachable.get(place)
+    if (earliest === undefined) return false
+    const tick = Math.max(
+      earliest + 1,
+      ...item.requires.map(({ tick }) => tick ?? 0),
+    )
+    return (
+      tick < deadline &&
+      meetsConditions(
+        {
+          ...projected,
+          campaign: {
+            ...world.campaign,
+            playerLocationId: place,
+            gameTick: tick,
+          },
+        },
+        item.requires,
+      )
+    )
+  })
 }
 
 export function campaignConversation(

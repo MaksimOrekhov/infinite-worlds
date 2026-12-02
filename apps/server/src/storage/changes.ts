@@ -192,6 +192,23 @@ export function applyChange(
         })
         .run()
       break
+    case 'schedule.reschedule':
+      requireTurnEvent(change.eventSeq, turnEvents)
+      requireChanged(
+        db
+          .update(scheduledEvents)
+          .set({ dueTick: change.dueTick })
+          .where(
+            and(
+              eq(scheduledEvents.campaignId, campaignId),
+              eq(scheduledEvents.id, change.id),
+              eq(scheduledEvents.dueTick, change.previousTick),
+              isNull(scheduledEvents.resolvedEventSeq),
+            ),
+          )
+          .run(),
+      )
+      break
     case 'schedule.resolve':
       requireChanged(
         db

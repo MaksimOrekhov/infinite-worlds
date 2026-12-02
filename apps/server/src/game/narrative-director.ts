@@ -9,6 +9,7 @@ import { type FundedWork, type JobAttempt } from '../storage/finance.ts'
 import { campaignEntity, compileCampaign } from './compiled-campaign.ts'
 import { visibleTargets } from './rules.ts'
 import { GameError } from './game-error.ts'
+import { futureEventOptions, permitsFutureEvent } from './future-events.ts'
 
 export function createNarrativeDirector(
   getStorage: () => ReturnType<typeof openCampaignStorage>,
@@ -41,7 +42,10 @@ export function createNarrativeDirector(
         ),
       )
       .map(({ key, label }) => ({ key, label }))
-    if (!opportunities.length) return
+    const events = definition.mechanics
+      ? futureEventOptions(world, scenario)
+      : undefined
+    if (events ? !events.length : !opportunities.length) return
     let funded: FundedWork<JobAttempt> | undefined
     let job
     try {
@@ -95,7 +99,8 @@ export function createNarrativeDirector(
           conflict: definition.conflict,
           cause: job.cause,
           publicRecent: recent,
-          opportunities,
+          opportunities: events ? [] : opportunities,
+          ...(events && { events }),
         },
         funded,
         storage.finance,
@@ -103,9 +108,15 @@ export function createNarrativeDirector(
       )
       storage.jobs.finishDirector(
         attempt,
-        opportunities.some(({ key }) => key === draft.opportunity)
-          ? draft.opportunity
-          : null,
+        events
+          ? draft.event &&
+            !draft.opportunity &&
+            permitsFutureEvent(world, scenario, draft.event)
+            ? draft.event
+            : null
+          : opportunities.some(({ key }) => key === draft.opportunity)
+            ? draft.opportunity
+            : null,
       )
     } catch (error) {
       storage.jobs.fail(

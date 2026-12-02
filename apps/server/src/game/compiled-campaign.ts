@@ -3,7 +3,16 @@ import { stableId, type GameWorld, type Scenario } from './model.ts'
 
 export function campaignEntity(
   campaignId: string,
-  kind: 'location' | 'fact' | 'npc' | 'conversation' | 'opportunity',
+  kind:
+    | 'location'
+    | 'fact'
+    | 'npc'
+    | 'conversation'
+    | 'opportunity'
+    | 'task'
+    | 'lead'
+    | 'topic'
+    | 'argument',
   key: string,
 ) {
   return stableId(campaignId, kind + '/' + key)
@@ -58,7 +67,7 @@ export function compileCampaign(
       ),
       relationships: definition.relationships.map(({ from, to, trust }) => ({
         sourceNpcId: npc(from),
-        targetNpcId: npc(to),
+        targetNpcId: to === null ? null : npc(to),
         trust,
       })),
     },
@@ -74,10 +83,39 @@ export function compileCampaign(
     disclosures: Object.fromEntries(
       definition.facts.map(({ key, disclosure }) => [fact(key), disclosure]),
     ),
-    tasks: [],
-    leads: [],
-    topics: [],
-    effects: [],
+    tasks: (definition.mechanics?.tasks ?? []).map((item) => ({
+      id: campaignEntity(id, 'task', item.key),
+      npcId: npc(item.npc),
+      label: item.label,
+      minutes: item.minutes,
+      origin: place(item.location),
+      factId: fact(item.fact),
+      conditions: item.requires,
+    })),
+    leads: (definition.mechanics?.leads ?? []).map((item) => ({
+      id: campaignEntity(id, 'lead', item.key),
+      label: item.label,
+      locationId: place(item.location),
+      factId: fact(item.fact),
+      requires: [],
+      conditions: item.requires,
+    })),
+    topics: (definition.mechanics?.topics ?? []).map((item) => ({
+      id: campaignEntity(id, 'topic', item.key),
+      npcId: npc(item.npc),
+      label: item.label,
+      factId: fact(item.fact),
+      reply: item.reply,
+      conditions: item.requires,
+    })),
+    effects: (definition.mechanics?.effects ?? []).map((item) => ({
+      key: item.key,
+      delay: item.delay,
+      npcId: npc(item.npc),
+      from: place(item.from),
+      to: place(item.to),
+      type: 'relocate',
+    })),
   }
 }
 

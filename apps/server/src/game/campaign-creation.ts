@@ -104,7 +104,7 @@ export function createCampaignCreationService(
             id: attempt.campaignId,
             scene: { title: definition.title, choices: [], blocks: [] },
           }
-          const world = initialWorld(seed)
+          const world = initialWorld(seed, true)
           const intro = [definition.role, definition.premise].join(' ')
           const narration = preparePublicNarration(
             world,
@@ -118,6 +118,7 @@ export function createCampaignCreationService(
             ],
             publicNarrativeContext(world, brief.language),
             seed.facts,
+            { definition },
           )
           const draft = await active.opening(
             narration.input,
