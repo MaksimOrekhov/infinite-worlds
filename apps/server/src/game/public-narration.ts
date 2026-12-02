@@ -1,6 +1,8 @@
 import { type PublicScene } from '@infinite-worlds/contracts'
 import { type PublicContext } from '../ai/wire.ts'
 import { type GameWorld } from './model.ts'
+import { type CampaignDefinition } from './campaign-definition.ts'
+import { campaignEntity } from './compiled-campaign.ts'
 import {
   creativeNarration,
   narrationInput,
@@ -32,6 +34,7 @@ export function preparePublicNarration(
   outcomes: readonly Outcome[],
   context: PublicContext,
   facts: readonly { id: string; statement: string }[],
+  generated?: { definition: CampaignDefinition; playerAction?: string },
 ) {
   const plan = narrationInput(outcomes)
   const locationId = world.campaign.playerLocationId
@@ -50,10 +53,44 @@ export function preparePublicNarration(
       .filter(({ id }) => !knownFacts.has(id))
       .map(({ statement }) => statement),
   ].filter((phrase) => phrase.trim().length >= 3)
+  const normalize = (value: string) => value.normalize('NFC').toLowerCase()
+  const shareable = (value: string) =>
+    !hiddenPhrases.some((phrase) =>
+      normalize(value).includes(normalize(phrase)),
+    )
+  const cast = generated?.definition.npcs.flatMap((actor) => {
+    const id = campaignEntity(world.campaign.id, 'npc', actor.key)
+    if (
+      !world.npcs.some((npc) => npc.id === id && npc.knownToPlayer) ||
+      !plan.outcomes.some(
+        ({ reference }) =>
+          reference?.type === 'dialogue' && reference.npcId === id,
+      )
+    )
+      return []
+    return [
+      {
+        name: actor.name,
+        voice: shareable(actor.voice) ? actor.voice : '',
+        demeanor: shareable(actor.demeanor) ? actor.demeanor : '',
+        trust:
+          world.relationships?.find(
+            ({ sourceNpcId, targetNpcId }) =>
+              sourceNpcId === id && targetNpcId === null,
+          )?.trust ?? 0,
+      },
+    ]
+  })
+  const playerAction = generated?.playerAction?.slice(0, 900).trim()
 
   return {
     input: {
-      context: { ...context, location: location ?? context.location },
+      context: {
+        ...context,
+        location: location ?? context.location,
+        ...(cast?.length && { cast }),
+        ...(playerAction && shareable(playerAction) && { playerAction }),
+      },
       outcomes: plan.outcomes
         .slice(0, 40)
         .map(({ id, kind, required, templates, reference }) => ({

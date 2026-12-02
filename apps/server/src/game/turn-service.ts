@@ -322,16 +322,31 @@ export function createTurnService(
               result.outcomes,
               context,
               snapshot.facts,
+              scenario.generated && {
+                definition: scenario.generated,
+                playerAction:
+                  action.type === 'freeText' ? action.text : undefined,
+              },
             )
-            const draft = await stopWaiting(
-              () =>
-                track(
-                  ai.narrate(narration.input, funded!, storage.finance, signal),
-                ),
-              signal,
-            )
-            publish('validating')
-            blocks = narration.render(draft).blocks
+            try {
+              const draft = await stopWaiting(
+                () =>
+                  track(
+                    ai.narrate(
+                      narration.input,
+                      funded!,
+                      storage.finance,
+                      signal,
+                    ),
+                  ),
+                signal,
+              )
+              publish('validating')
+              blocks = narration.render(draft).blocks
+            } catch (error) {
+              if (!result.world.narrative?.ending || signal.aborted) throw error
+              blocks = narration.render({ lines: [] }).blocks
+            }
           } else {
             const narrative = narrationInput(result.outcomes)
             const narrationRequest = providerNarrationInput(narrative)
@@ -366,6 +381,7 @@ export function createTurnService(
               attempt,
               {
                 gameTick: result.world.campaign.gameTick,
+                narrative: result.world.narrative,
                 events: result.events,
                 changes: result.changes,
                 scene,

@@ -5,6 +5,7 @@ import {
   visualPassportSchema,
 } from '@infinite-worlds/contracts'
 import { z } from 'zod'
+import { narrativeStateSchema } from '../game/campaign-definition.ts'
 import { actionPlanSchema } from '../game/action-plan.ts'
 
 export const idSchema = z.uuid().transform((id) => id.toLowerCase())
@@ -158,6 +159,7 @@ export const turnAttemptSchema = z.strictObject({
 })
 export const turnCommitSchema = z.strictObject({
   gameTick: nonnegative,
+  narrative: narrativeStateSchema.optional(),
   events: z
     .array(
       z.strictObject({

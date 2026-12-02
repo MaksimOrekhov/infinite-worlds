@@ -33,6 +33,7 @@ export type NarrationPlan = {
   outcomes: (NarrationInput['outcomes'][number] & {
     kind: Exclude<Outcome, { visibility: 'private' }>['kind']
     detail?: string
+    reaction?: 'answer' | 'accept' | 'refuse' | 'counter'
     reference?: BlockReference
   })[]
 }
@@ -73,6 +74,8 @@ export function narrationInput(outcomes: readonly Outcome[]): NarrationPlan {
         departed: `Персонаж «${detail}» покидает локацию.`,
         arrived: `Персонаж «${detail}» прибывает в локацию.`,
         npcDied: `Вы наблюдаете гибель персонажа «${detail}».`,
+        description: detail,
+        epilogue: detail,
         skipped: 'Зависимое действие пропущено.',
       }[outcome.kind]
       let reference: BlockReference | undefined
@@ -88,6 +91,7 @@ export function narrationInput(outcomes: readonly Outcome[]): NarrationPlan {
           required: outcome.visibility === 'required',
           templates: [{ id: stableId(outcome.id, 'standard'), text: wording }],
           reference,
+          ...('reaction' in outcome && { reaction: outcome.reaction }),
         },
       ]
     }),
@@ -214,6 +218,7 @@ function usableLine(
 ) {
   // The actual clue is projected from the player's knowledge by the server.
   if (
+    outcome.kind === 'epilogue' ||
     outcome.reference?.type === 'clue' ||
     /[<>]|(?:https?:\/\/|www\.|javascript:|data:)|[\p{Cc}&&[^\n\t]]/iv.test(
       text,
@@ -224,6 +229,11 @@ function usableLine(
   if (hiddenPhrases.some((phrase) => normalized.includes(phrase))) return false
 
   const { kind, detail } = outcome
+  if (
+    (outcome.reaction === 'refuse' || outcome.reaction === 'counter') &&
+    assertsSuccess(normalized)
+  )
+    return false
   // Check visible contradictions for the specific outcome. These are conservative
   // checks for obvious claims, not a proof of the truth of arbitrary prose.
   if (

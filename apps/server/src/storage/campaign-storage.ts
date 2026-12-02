@@ -762,6 +762,23 @@ export function openCampaignStorage(
                 .run()
             }
             const turnEvents = { first: previousEventSeq + 1, last: seq }
+            if (commit.narrative) {
+              const { markers, offers, promises } = commit.narrative
+              if (
+                [
+                  ...Object.values(markers),
+                  ...Object.values(offers).map(({ eventSeq }) => eventSeq),
+                  ...Object.values(promises).map(({ eventSeq }) => eventSeq),
+                ].some((reference) => reference > seq)
+              )
+                throw new StorageError('invalid_change')
+              const state = tx
+                .update(campaignDefinitions)
+                .set({ narrative: commit.narrative })
+                .where(eq(campaignDefinitions.campaignId, campaignId))
+                .run()
+              if (state.changes !== 1) throw new StorageError('invalid_change')
+            }
             for (const change of commit.changes) {
               applyChange(tx, campaignId, change, turnEvents)
             }
