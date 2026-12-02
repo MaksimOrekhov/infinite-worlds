@@ -414,6 +414,55 @@ it('binds a separately authorized count to the identical generation input and au
   }
 })
 
+it('records a failed input verification separately and never sends generation', async () => {
+  const fetch = vi.fn<typeof globalThis.fetch>(async (url) => {
+    expect(String(url)).toBe('https://api.openai.com/v1/responses/input_tokens')
+    return Response.json(
+      { error: { code: 'endpoint_unavailable' } },
+      { status: 503 },
+    )
+  })
+  const fixture = await setup(
+    fetch,
+    {
+      IW_OPENAI_TOKEN_COUNT_POLICY: 'verified-free',
+      IW_OPENAI_TOKEN_COUNT_TERMS:
+        'Offline authorization for the verifier fixture',
+    },
+    false,
+  )
+  expect((await fixture.submit()).statusCode).toBe(202)
+  await expect
+    .poll(fixture.status)
+    .toMatchObject({ status: 'failed', error: { code: 'input_unverified' } })
+  expect(fetch).toHaveBeenCalledTimes(1)
+  const totals = (await app!.inject('/api/usage')).json()
+  expect(totals).toMatchObject({
+    confirmedNano: '0',
+    reservedNano: '0',
+    unknownNano: '0',
+  })
+  const database = openMigratedDatabase(databasePath)
+  try {
+    expect(
+      database
+        .prepare('SELECT count(*) FROM usage_records WHERE sent_at IS NOT NULL')
+        .pluck()
+        .get(),
+    ).toBe(0)
+    expect(
+      database
+        .prepare(
+          "SELECT count(*) FROM ai_finance_audit WHERE event = 'count_requested'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(1)
+  } finally {
+    database.close()
+  }
+})
+
 it('keeps exhausted attempts across a restart', async () => {
   const fetch = vi.fn<typeof globalThis.fetch>(async () =>
     response('gpt-6-luna', '{'),

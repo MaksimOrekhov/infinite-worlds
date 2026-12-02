@@ -206,3 +206,267 @@ it('records manual evidence when restoring an uncertain concurrency slot', async
     storage.close()
   }
 })
+
+const normalUsage: NonNullable<ProviderReport['usage']> = {
+  input_tokens: 100,
+  output_tokens: 20,
+  total_tokens: 120,
+  input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+  output_tokens_details: { reasoning_tokens: 5 },
+}
+const unknownReport: ProviderReport = {
+  outcome: 'temporary',
+  terminal: false,
+  requestId: 'req-original',
+  responseId: 'resp-original',
+  model: profile.model,
+  tier: 'default',
+  latencyMs: 15,
+}
+
+it('keeps known request identity when late usage arrives after the lease and ignores identical replays', async () => {
+  const campaign = seed()
+  const { funded } = await child(campaign, true)
+  const { operationId } = funded.reservations[0]
+  const storage = openCampaignStorage(path, () => now)
+  try {
+    expect(
+      storage.finance.report(
+        campaign,
+        operationId,
+        funded.owner,
+        unknownReport,
+      ),
+    ).toBe(true)
+    now = 1050
+    storage.finance.recover()
+    const completion: ProviderReport = {
+      outcome: 'completed',
+      terminal: true,
+      latencyMs: 43,
+      usage: normalUsage,
+    }
+    expect(
+      storage.finance.report(campaign, operationId, funded.owner, completion),
+    ).toBe(true)
+    expect(
+      storage.finance.report(campaign, operationId, funded.owner, completion),
+    ).toBe(false)
+    expect(
+      storage.finance.report(
+        campaign,
+        operationId,
+        funded.owner,
+        unknownReport,
+      ),
+    ).toBe(false)
+    const connection = openMigratedDatabase(path)
+    try {
+      expect(
+        connection
+          .prepare(
+            `
+        SELECT provider_request_id, provider_response_id, actual_model, service_tier, billing_state, actual_nano
+        FROM usage_records WHERE operation_id = ?
+      `,
+          )
+          .get(operationId),
+      ).toEqual({
+        provider_request_id: 'req-original',
+        provider_response_id: 'resp-original',
+        actual_model: profile.model,
+        service_tier: 'default',
+        billing_state: 'settled',
+        actual_nano: 20_000,
+      })
+      expect(
+        connection
+          .prepare(
+            'SELECT event FROM ai_finance_audit WHERE operation_id = ? ORDER BY id',
+          )
+          .pluck()
+          .all(operationId),
+      ).toEqual(['reserved', 'dispatching', 'unknown', 'settled'])
+    } finally {
+      connection.close()
+    }
+  } finally {
+    storage.close()
+  }
+})
+
+it.each([
+  { requestId: 'req-conflict' },
+  { responseId: 'resp-conflict' },
+  { model: 'gpt-6.1-terra' },
+  { tier: 'priority' },
+])(
+  'holds the original reserve and identity after a conflicting refinement %j',
+  async (replacement) => {
+    const campaign = seed()
+    const { funded } = await child(campaign, true)
+    const { operationId } = funded.reservations[0]
+    const storage = openCampaignStorage(path, () => now)
+    try {
+      storage.finance.report(campaign, operationId, funded.owner, unknownReport)
+      expect(() =>
+        storage.finance.report(campaign, operationId, funded.owner, {
+          ...unknownReport,
+          terminal: true,
+          usage: normalUsage,
+          ...replacement,
+        }),
+      ).toThrow('conflict')
+      expect(storage.finance.usage(undefined, policy)).toMatchObject({
+        confirmedNano: '0',
+        unknownNano: '62500',
+        blocked: 'concurrency',
+      })
+      expect(
+        storage.finance.report(
+          campaign,
+          operationId,
+          funded.owner,
+          unknownReport,
+        ),
+      ).toBe(false)
+    } finally {
+      storage.close()
+    }
+  },
+)
+
+it('prices known usage when the missing Standard tier is verified against the original tariff', async () => {
+  const campaign = seed()
+  const { funded } = await child(campaign, true)
+  const { operationId } = funded.reservations[0]
+  const storage = openCampaignStorage(path, () => now)
+  try {
+    const report: ProviderReport = {
+      ...unknownReport,
+      outcome: 'completed',
+      terminal: true,
+      tier: undefined,
+      usage: normalUsage,
+    }
+    expect(
+      storage.finance.report(campaign, operationId, funded.owner, report),
+    ).toBe(true)
+    expect(storage.finance.usage(undefined, policy)).toMatchObject({
+      confirmedNano: '0',
+      unknownNano: '62500',
+    })
+    expect(() =>
+      storage.finance.report(campaign, operationId, funded.owner, {
+        ...report,
+        tier: 'default',
+        usage: { ...normalUsage, output_tokens: 21, total_tokens: 121 },
+      }),
+    ).toThrow('conflict')
+    expect(storage.finance.usage(undefined, policy)).toMatchObject({
+      confirmedNano: '0',
+      unknownNano: '62500',
+    })
+
+    const verified: ProviderReport = {
+      outcome: 'completed',
+      terminal: true,
+      latencyMs: 15,
+      tier: 'default',
+    }
+    expect(
+      storage.finance.report(campaign, operationId, funded.owner, verified),
+    ).toBe(true)
+    expect(
+      storage.finance.report(campaign, operationId, funded.owner, verified),
+    ).toBe(false)
+    expect(storage.finance.usage(undefined, policy)).toMatchObject({
+      confirmedNano: '20000',
+      unknownNano: '0',
+    })
+    expect(() =>
+      storage.finance.report(campaign, operationId, funded.owner, {
+        ...verified,
+        usage: { ...normalUsage, output_tokens: 21, total_tokens: 121 },
+      }),
+    ).toThrow('conflict')
+  } finally {
+    storage.close()
+  }
+})
+
+it('does not reprice a historical operation against a different tariff version', async () => {
+  const campaign = seed()
+  const { funded } = await child(campaign, true)
+  const { operationId } = funded.reservations[0]
+  const storage = openCampaignStorage(path, () => now)
+  const db = openMigratedDatabase(path)
+  try {
+    storage.finance.report(campaign, operationId, funded.owner, {
+      ...unknownReport,
+      terminal: true,
+      tier: undefined,
+      usage: normalUsage,
+    })
+    db.prepare(
+      "UPDATE usage_records SET tariff_version = 'historical' WHERE operation_id = ?",
+    ).run(operationId)
+    expect(() =>
+      storage.finance.report(campaign, operationId, funded.owner, {
+        ...unknownReport,
+        terminal: true,
+        usage: normalUsage,
+      }),
+    ).toThrow('conflict')
+    expect(storage.finance.usage(undefined, policy)).toMatchObject({
+      confirmedNano: '0',
+      unknownNano: '62500',
+    })
+  } finally {
+    db.close()
+    storage.close()
+  }
+})
+
+it('treats omitted cache write breakdowns in existing usage as known zero', async () => {
+  const campaign = seed()
+  const { funded } = await child(campaign, true)
+  const { operationId } = funded.reservations[0]
+  const storage = openCampaignStorage(path, () => now)
+  const db = openMigratedDatabase(path)
+  try {
+    storage.finance.report(campaign, operationId, funded.owner, {
+      ...unknownReport,
+      terminal: true,
+      tier: undefined,
+      usage: normalUsage,
+    })
+    db.prepare(
+      `UPDATE usage_records SET cache_write_30m = NULL, cache_write_12h = NULL WHERE operation_id = ?`,
+    ).run(operationId)
+    expect(() =>
+      storage.finance.report(campaign, operationId, funded.owner, {
+        ...unknownReport,
+        terminal: true,
+        usage: {
+          ...normalUsage,
+          input_tokens_details: {
+            cached_tokens: 0,
+            cache_write_tokens: 5,
+            cache_write_tokens_details: {
+              ttl_30m_tokens: 5,
+              ttl_12h_tokens: 0,
+            },
+          },
+        },
+      }),
+    ).toThrow('conflict')
+    expect(storage.finance.usage(undefined, policy)).toMatchObject({
+      confirmedNano: '0',
+      unknownNano: '62500',
+    })
+  } finally {
+    db.close()
+    storage.close()
+  }
+})

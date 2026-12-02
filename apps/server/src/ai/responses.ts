@@ -61,9 +61,32 @@ function retryTime(value: string | null | undefined) {
   return Number.isSafeInteger(time) && time > now ? time : undefined
 }
 
+type ModelOutput = { type: 'text' | 'refusal'; text: string }[]
+type CaptureOutput = (output: ModelOutput) => void
+
+function modelContents(response: OpenAI.Responses.Response) {
+  return response.output
+    .filter((item) => item.type === 'message')
+    .flatMap(({ content }) => content)
+}
+
+function captureModelOutput(
+  response: OpenAI.Responses.Response,
+  capture: CaptureOutput,
+) {
+  capture(
+    modelContents(response).flatMap((item): ModelOutput => {
+      if (item.type === 'output_text')
+        return [{ type: 'text', text: item.text }]
+      if (item.type === 'refusal')
+        return [{ type: 'refusal', text: item.refusal }]
+      return []
+    }),
+  )
+}
+
 function readFinal(response: OpenAI.Responses.Response, phase: AiPhase) {
-  const messages = response.output.filter((item) => item.type === 'message')
-  const contents = messages.flatMap(({ content }) => content)
+  const contents = modelContents(response)
   if (
     contents.some(({ type }) => type === 'refusal') ||
     response.incomplete_details?.reason === 'content_filter'
@@ -125,6 +148,7 @@ export function createOpenAiProvider(
     turn: FundedTurn,
     finance: ReturnType<typeof createFinance>,
     signal: AbortSignal,
+    capture?: CaptureOutput,
   ): Promise<unknown> {
     const profile = config.profiles[phase]
     const body = responsesRequest(phase, profile, input)
@@ -244,6 +268,7 @@ export function createOpenAiProvider(
       report.tier = response.service_tier
       const usage = usageSchema.safeParse(response.usage)
       if (usage.success) report.usage = usage.data
+      if (capture) captureModelOutput(response, capture)
       // Only a published exact model ID and Standard tier are currently accepted.
       if (
         response.model !== profile.model ||
@@ -312,9 +337,10 @@ export function createOpenAiProvider(
       turn: FundedTurn,
       ledger: ReturnType<typeof createFinance>,
       signal: AbortSignal,
+      capture?: CaptureOutput,
     ) {
       return narrationWire.parse(
-        await send('narrate', input, turn, ledger, signal),
+        await send('narrate', input, turn, ledger, signal, capture),
       )
     },
     hasVerifiedCounts: Boolean(counts || verify),

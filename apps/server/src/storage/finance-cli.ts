@@ -32,6 +32,25 @@ try {
         2,
       ),
     )
+  } else if (command === 'counts') {
+    console.log(
+      JSON.stringify(
+        db
+          .prepare(
+            `
+      SELECT
+        COUNT(CASE WHEN event = 'count_requested' THEN 1 END) AS requested,
+        COUNT(CASE WHEN event = 'count_finished' THEN 1 END) AS finished,
+        COUNT(CASE WHEN event = 'count_finished' AND json_extract(detail, '$.tokens') IS NOT NULL THEN 1 END) AS returned_count
+      FROM ai_finance_audit
+      WHERE event IN ('count_requested', 'count_finished')
+    `,
+          )
+          .get(),
+        null,
+        2,
+      ),
+    )
   } else {
     const evidence = z.string().trim().min(8).max(500).parse(values.evidence)
     if (command === 'reconcile') {
@@ -53,7 +72,7 @@ try {
       if (config.mode !== 'openai')
         throw new Error('Expected explicit OpenAI budget settings')
       finance.configure(config.budget, evidence)
-    } else throw new Error('Use list, reconcile, unblock or configure')
+    } else throw new Error('Use list, counts, reconcile, unblock or configure')
   }
 } finally {
   db.close()

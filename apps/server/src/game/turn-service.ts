@@ -14,7 +14,6 @@ import {
   createOpenAiProvider,
   type AiTransportOptions,
 } from '../ai/responses.ts'
-import { type PublicContext } from '../ai/wire.ts'
 import { type FundedTurn } from '../storage/finance.ts'
 import { type openCampaignStorage } from '../storage/campaign-storage.ts'
 import {
@@ -27,7 +26,6 @@ import { findScenario } from './fixtures.ts'
 import { GameError } from './game-error.ts'
 import { initialWorld, type GameWorld } from './model.ts'
 import {
-  creativeNarrationBlocks,
   mockNarrative,
   narrationBlocks,
   narrationInput,
@@ -35,6 +33,10 @@ import {
   providerNarrationInput,
   type NarrativeProvider,
 } from './narrative.ts'
+import {
+  preparePublicNarration,
+  publicNarrativeContext,
+} from './public-narration.ts'
 import { resolveTurn } from './resolve-turn.ts'
 import { conflictResolved, sceneChoices, visibleTargets } from './rules.ts'
 
@@ -249,21 +251,11 @@ export function createTurnService(
           const previousScene = publicSceneSchema.safeParse(
             snapshot.confirmedScene?.scene,
           )
-          const context: PublicContext = {
-            language: scenario.seed.settings.language,
-            location:
-              world.locations.find(
-                ({ id, knownToPlayer }) =>
-                  knownToPlayer && world.campaign.playerLocationId === id,
-              )?.name ?? null,
-            recent: previousScene.success
-              ? previousScene.data.blocks
-                  .flatMap((block) =>
-                    'text' in block ? [block.text.slice(0, 130)] : [],
-                  )
-                  .slice(-2)
-              : [],
-          }
+          const context = publicNarrativeContext(
+            world,
+            scenario.seed.settings.language,
+            previousScene.success ? previousScene.data : undefined,
+          )
           const action = request.action
           let plan
           if (action.type === 'choose') {
@@ -312,68 +304,29 @@ export function createTurnService(
           checkDeadline()
           publish('simulating')
           const result = resolveTurn(world, scenario, plan, attempt.turnId)
-          const narrative = narrationInput(result.outcomes)
-          const narrationRequest = providerNarrationInput(narrative)
           const locationId = result.world.campaign.playerLocationId
           checkDeadline()
           publish('narrating')
           let blocks: SceneDraft['blocks']
           if (ai && funded) {
-            const publicInput = {
-              context: {
-                ...context,
-                location:
-                  result.world.locations.find(
-                    ({ id, knownToPlayer }) =>
-                      knownToPlayer && id === locationId,
-                  )?.name ?? context.location,
-              },
-              outcomes: narrative.outcomes
-                .slice(0, 40)
-                .map(({ id, kind, required, templates, reference }) => ({
-                  id,
-                  kind,
-                  required,
-                  wording: templates[0].text,
-                  ...(reference?.type === 'dialogue'
-                    ? {
-                        speaker: result.world.npcs.find(
-                          (npc) =>
-                            npc.id === reference.npcId && npc.knownToPlayer,
-                        )?.name,
-                      }
-                    : {}),
-                })),
-            }
+            const narration = preparePublicNarration(
+              result.world,
+              result.outcomes,
+              context,
+              snapshot.facts,
+            )
             const draft = await stopWaiting(
               () =>
                 track(
-                  ai.narrate(publicInput, funded!, storage.finance, signal),
+                  ai.narrate(narration.input, funded!, storage.finance, signal),
                 ),
               signal,
             )
             publish('validating')
-            const knownFacts = new Set(
-              result.world.playerKnowledge.map(({ factId }) => factId),
-            )
-            const hiddenPhrases = [
-              ...result.world.locations
-                .filter(({ knownToPlayer }) => !knownToPlayer)
-                .map(({ name }) => name),
-              ...result.world.npcs
-                .filter(({ knownToPlayer }) => !knownToPlayer)
-                .map(({ name }) => name),
-              ...snapshot.facts
-                .filter(({ id }) => !knownFacts.has(id))
-                .map(({ statement }) => statement),
-            ].filter((phrase) => phrase.trim().length >= 3)
-            blocks = creativeNarrationBlocks(
-              narrative,
-              draft,
-              locationId ? 1 : 0,
-              hiddenPhrases,
-            )
+            blocks = narration.render(draft).blocks
           } else {
+            const narrative = narrationInput(result.outcomes)
+            const narrationRequest = providerNarrationInput(narrative)
             blocks = narrationBlocks(
               narrative,
               await stopWaiting(
@@ -382,8 +335,8 @@ export function createTurnService(
               ),
               locationId ? 1 : 0,
             )
+            if (locationId) blocks.unshift({ type: 'location', locationId })
           }
-          if (locationId) blocks.unshift({ type: 'location', locationId })
           const { choices, choicePlans } = sceneChoices(result.world, scenario)
           const scene: SceneDraft = {
             title: scenario.seed.settings.title,

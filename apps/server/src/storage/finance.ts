@@ -11,6 +11,7 @@ import {
   maximumCost,
   priceUsage,
   tariffVersion,
+  usageSchema,
   type TokenUsage,
 } from '../ai/pricing.ts'
 import { GameError } from '../game/game-error.ts'
@@ -53,6 +54,21 @@ type Operation = {
   reserved_nano: bigint
   report_digest: string | null
   actual_nano: bigint | null
+  actual_model: string | null
+  service_tier: string | null
+  provider_request_id: string | null
+  provider_response_id: string | null
+  input_tokens: bigint | null
+  cached_input_tokens: bigint | null
+  output_tokens: bigint | null
+  reasoning_tokens: bigint | null
+  cache_write_30m: bigint | null
+  cache_write_12h: bigint | null
+  first_output_ms: bigint | null
+  first_text_ms: bigint | null
+  latency_ms: bigint | null
+  result: string | null
+  slot_held: bigint
 }
 type Totals = {
   confirmed: bigint
@@ -60,6 +76,101 @@ type Totals = {
   uncertain: bigint
   unknown_count: bigint
   slots: bigint
+}
+
+function addEvidence<T extends string | bigint>(
+  known: T | null,
+  observed?: T | null,
+) {
+  if (known !== null && observed != null && known !== observed)
+    throw new StorageError('conflict')
+  return known ?? observed ?? null
+}
+
+function usageEvidence(row: Operation, usage: TokenUsage | undefined) {
+  function count(known: bigint | null, incoming?: number) {
+    return addEvidence(
+      known,
+      incoming === undefined ? undefined : BigInt(incoming),
+    )
+  }
+  const writes = usage?.input_tokens_details.cache_write_tokens_details
+  const input = count(row.input_tokens, usage?.input_tokens)
+  const cached = count(
+    row.cached_input_tokens,
+    usage?.input_tokens_details.cached_tokens,
+  )
+  const output = count(row.output_tokens, usage?.output_tokens)
+  const reasoning = count(
+    row.reasoning_tokens,
+    usage?.output_tokens_details.reasoning_tokens,
+  )
+  // The original journal omitted the breakdown only for zero cache writes.
+  const recordedZero = row.input_tokens === null ? null : 0n
+  const write30m = count(
+    row.cache_write_30m ?? recordedZero,
+    usage && (writes?.ttl_30m_tokens ?? 0),
+  )
+  const write12h = count(
+    row.cache_write_12h ?? recordedZero,
+    usage && (writes?.ttl_12h_tokens ?? 0),
+  )
+  if (
+    input === null ||
+    cached === null ||
+    output === null ||
+    reasoning === null
+  )
+    return undefined
+  return usageSchema.parse({
+    input_tokens: Number(input),
+    total_tokens: Number(input + output),
+    input_tokens_details: {
+      cached_tokens: Number(cached),
+      cache_write_tokens: Number((write30m ?? 0n) + (write12h ?? 0n)),
+      cache_write_tokens_details: {
+        ttl_30m_tokens: Number(write30m ?? 0n),
+        ttl_12h_tokens: Number(write12h ?? 0n),
+      },
+    },
+    output_tokens: Number(output),
+    output_tokens_details: { reasoning_tokens: Number(reasoning) },
+  })
+}
+
+function reportFingerprint(report: ProviderReport) {
+  const {
+    outcome,
+    terminal,
+    model,
+    tier,
+    usage,
+    requestId,
+    responseId,
+    firstOutputMs,
+    firstTextMs,
+    latencyMs,
+    retryAfter,
+    block,
+  } = report
+  return createHash('sha256')
+    .update(
+      JSON.stringify({
+        outcome,
+        terminal,
+        model: model ?? undefined,
+        tier: tier ?? undefined,
+        usage,
+        requestId,
+        responseId,
+        firstOutputMs,
+        firstTextMs,
+        latencyMs,
+        retryAfter,
+        block,
+      }),
+    )
+    .digest('hex')
 }
 
 function policyJson(policy: BudgetPolicy) {
@@ -398,7 +509,7 @@ export function createFinance(db: Database, clock: () => number) {
       campaignId: string,
       operationId: string,
       owner: string,
-      report: ProviderReport,
+      observation: ProviderReport,
     ) {
       return db
         .transaction(() => {
@@ -409,22 +520,92 @@ export function createFinance(db: Database, clock: () => number) {
             row.tariff_version !== tariffVersion
           )
             throw new StorageError('conflict')
-          const reportDigest = createHash('sha256')
-            .update(JSON.stringify(report))
-            .digest('hex')
-          if (row.report_digest === reportDigest) return false
+          const report = {
+            ...observation,
+            usage: observation.usage && usageSchema.parse(observation.usage),
+          }
+          const reportDigest = reportFingerprint(report)
           if (
-            !['dispatching', 'unknown'].includes(row.billing_state) ||
-            (row.report_digest && !report.usage)
+            row.report_digest === reportDigest ||
+            (row.report_digest &&
+              db
+                .prepare(
+                  `
+              SELECT 1 FROM ai_finance_audit
+              WHERE campaign_id = ? AND operation_id = ?
+                AND CASE WHEN json_valid(detail) THEN json_extract(detail, '$.reportDigest') END = ?
+            `,
+                )
+                .get(campaignId, operationId, reportDigest))
+          )
+            return false
+          if (
+            !['dispatching', 'unknown', 'unpriced', 'settled'].includes(
+              row.billing_state,
+            )
           )
             throw new StorageError('conflict')
-          const { model, tier, usage } = report
-          const actual =
-            model && isModel(model) && tier === 'default' && usage
+
+          const requestId = addEvidence(
+            row.provider_request_id,
+            report.requestId,
+          )
+          const responseId = addEvidence(
+            row.provider_response_id,
+            report.responseId,
+          )
+          const model = addEvidence(row.actual_model, report.model)
+          const tier = addEvidence(row.service_tier, report.tier)
+          const settled = row.billing_state === 'settled'
+          const terminal = row.slot_held === 0n || report.terminal
+          if (report.usage && !terminal) throw new StorageError('conflict')
+          const usage = usageEvidence(row, report.usage)
+          const firstOutputMs =
+            row.first_output_ms ?? report.firstOutputMs ?? null
+          const firstTextMs = row.first_text_ms ?? report.firstTextMs ?? null
+          if (
+            settled &&
+            (row.result !== report.outcome ||
+              (row.latency_ms !== null &&
+                row.latency_ms !== BigInt(report.latencyMs)) ||
+              (row.first_output_ms !== null &&
+                report.firstOutputMs !== undefined &&
+                row.first_output_ms !== BigInt(report.firstOutputMs)) ||
+              (row.first_text_ms !== null &&
+                report.firstTextMs !== undefined &&
+                row.first_text_ms !== BigInt(report.firstTextMs)))
+          )
+            throw new StorageError('conflict')
+          const latencyMs =
+            row.slot_held === 0n && row.latency_ms !== null
+              ? row.latency_ms
+              : report.latencyMs
+          const actual = settled
+            ? row.actual_nano
+            : model && isModel(model) && tier === 'default' && usage
               ? priceUsage(model, usage)
               : null
           const state =
             actual !== null ? 'settled' : usage ? 'unpriced' : 'unknown'
+          const outcome =
+            row.slot_held === 0n && row.result !== null
+              ? row.result
+              : report.outcome
+          const evidenceAdded =
+            requestId !== row.provider_request_id ||
+            responseId !== row.provider_response_id ||
+            model !== row.actual_model ||
+            tier !== row.service_tier ||
+            (row.input_tokens === null && usage !== undefined) ||
+            firstOutputMs !== row.first_output_ms ||
+            firstTextMs !== row.first_text_ms
+          if (
+            row.report_digest &&
+            state === row.billing_state &&
+            terminal === (row.slot_held === 0n) &&
+            !evidenceAdded
+          )
+            return false
           const now = clock()
           const tokenDetail = usage?.input_tokens_details
           db.prepare(
@@ -439,9 +620,9 @@ export function createFinance(db: Database, clock: () => number) {
           ).run(
             state,
             usage ? 'recorded' : 'unknown',
-            report.outcome,
+            outcome,
             now,
-            report.terminal ? 0 : 1,
+            terminal ? 0 : 1,
             model ?? null,
             tier ?? null,
             actual,
@@ -452,11 +633,11 @@ export function createFinance(db: Database, clock: () => number) {
             usage?.output_tokens_details.reasoning_tokens ?? null,
             tokenDetail?.cache_write_tokens_details?.ttl_30m_tokens ?? null,
             tokenDetail?.cache_write_tokens_details?.ttl_12h_tokens ?? null,
-            report.requestId ?? null,
-            report.responseId ?? null,
-            report.firstOutputMs ?? null,
-            report.firstTextMs ?? null,
-            report.latencyMs,
+            requestId,
+            responseId,
+            firstOutputMs,
+            firstTextMs,
+            latencyMs,
             campaignId,
             operationId,
           )
@@ -467,12 +648,19 @@ export function createFinance(db: Database, clock: () => number) {
             JSON.stringify({
               reportDigest,
               actual: actual?.toString(),
-              outcome: report.outcome,
+              before: row.billing_state,
+              outcome,
+              requestId,
+              responseId,
+              model,
+              tier,
+              usage,
+              tariff: row.tariff_version,
             }),
             now,
           )
           const unexpected =
-            (report.terminal &&
+            (terminal &&
               usage &&
               (model !== row.model || tier !== 'default')) ||
             (model && model !== row.model) ||

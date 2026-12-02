@@ -16,11 +16,16 @@ import {
   scenes,
 } from './schema.ts'
 
-export function projectScene(
-  db: Pick<BetterSQLite3Database, 'select'>,
-  campaignId: string,
+type SceneLookups = {
+  speaker(id: string): { name: string; knownToPlayer: boolean } | undefined
+  location(id: string): { name: string; knownToPlayer: boolean } | undefined
+  clue(id: string): { text: string | null } | undefined
+}
+
+export function projectSceneFromLookups(
   worldVersion: number,
   draft: SceneDraft,
+  lookups: SceneLookups,
 ) {
   const blocks: PublicScene['blocks'] = []
   for (const block of draft.blocks) {
@@ -29,11 +34,7 @@ export function projectScene(
         blocks.push({ type: 'description', text: block.text })
         break
       case 'dialogue': {
-        const speaker = db
-          .select({ name: npcs.name, knownToPlayer: npcs.knownToPlayer })
-          .from(npcs)
-          .where(and(eq(npcs.campaignId, campaignId), eq(npcs.id, block.npcId)))
-          .get()
+        const speaker = lookups.speaker(block.npcId)
         if (!speaker) {
           throw new StorageError('invalid_input')
         }
@@ -47,19 +48,7 @@ export function projectScene(
         break
       }
       case 'location': {
-        const location = db
-          .select({
-            name: locations.name,
-            knownToPlayer: locations.knownToPlayer,
-          })
-          .from(locations)
-          .where(
-            and(
-              eq(locations.campaignId, campaignId),
-              eq(locations.id, block.locationId),
-            ),
-          )
-          .get()
+        const location = lookups.location(block.locationId)
         if (!location) {
           throw new StorageError('invalid_input')
         }
@@ -69,20 +58,7 @@ export function projectScene(
         break
       }
       case 'clue': {
-        const knowledge = db
-          .select({ text: playerKnowledge.disclosedText })
-          .from(facts)
-          .leftJoin(
-            playerKnowledge,
-            and(
-              eq(playerKnowledge.campaignId, facts.campaignId),
-              eq(playerKnowledge.factId, facts.id),
-            ),
-          )
-          .where(
-            and(eq(facts.campaignId, campaignId), eq(facts.id, block.factId)),
-          )
-          .get()
+        const knowledge = lookups.clue(block.factId)
         if (!knowledge) {
           throw new StorageError('invalid_input')
         }
@@ -101,6 +77,44 @@ export function projectScene(
     blocks,
     ...(draft.cue && { cue: draft.cue }),
     choices: draft.choices.map(({ id, label }) => ({ id, label })),
+  })
+}
+
+export function projectScene(
+  db: Pick<BetterSQLite3Database, 'select'>,
+  campaignId: string,
+  worldVersion: number,
+  draft: SceneDraft,
+) {
+  return projectSceneFromLookups(worldVersion, draft, {
+    speaker: (id) =>
+      db
+        .select({ name: npcs.name, knownToPlayer: npcs.knownToPlayer })
+        .from(npcs)
+        .where(and(eq(npcs.campaignId, campaignId), eq(npcs.id, id)))
+        .get(),
+    location: (id) =>
+      db
+        .select({
+          name: locations.name,
+          knownToPlayer: locations.knownToPlayer,
+        })
+        .from(locations)
+        .where(and(eq(locations.campaignId, campaignId), eq(locations.id, id)))
+        .get(),
+    clue: (id) =>
+      db
+        .select({ text: playerKnowledge.disclosedText })
+        .from(facts)
+        .leftJoin(
+          playerKnowledge,
+          and(
+            eq(playerKnowledge.campaignId, facts.campaignId),
+            eq(playerKnowledge.factId, facts.id),
+          ),
+        )
+        .where(and(eq(facts.campaignId, campaignId), eq(facts.id, id)))
+        .get(),
   })
 }
 
