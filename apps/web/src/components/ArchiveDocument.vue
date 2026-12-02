@@ -16,7 +16,7 @@ defineProps<{ artifact: PublicArtifact }>()
     <template #trigger>
       <button
         type="button"
-        class="ui-button"
+        class="ui-button document-trigger"
       >
         <FileText
           :size="17"
@@ -62,9 +62,25 @@ defineProps<{ artifact: PublicArtifact }>()
 </template>
 
 <style scoped>
+.document-trigger {
+  justify-content: flex-start;
+  text-align: start;
+  border-inline-start: 3px double var(--accent);
+  background: linear-gradient(
+    105deg,
+    var(--scene-paper, var(--surface-panel)),
+    var(--surface-inset)
+  );
+}
+.document-trigger svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
 .archive-document {
   color: #2a2520;
-  background: repeating-linear-gradient(0deg, #f1e7d2 0 23px, #ece0c8 24px);
+  background:
+    radial-gradient(ellipse at 63% 28%, #fff8e690, transparent 68%),
+    repeating-linear-gradient(0deg, #f1e7d2 0 23px, #ece0c8 24px);
   border: 1px solid #aa9274;
   padding: clamp(1rem, 3vw, 2rem);
   box-shadow: 0.45rem 0.45rem #92725660;

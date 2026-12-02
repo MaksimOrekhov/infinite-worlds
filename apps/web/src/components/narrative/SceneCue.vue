@@ -55,8 +55,13 @@ defineProps<{
   align-items: flex-start;
   gap: 0.75rem;
   padding: 0.8rem 1rem;
-  border-inline-start: 2px solid var(--accent);
-  background: var(--surface-panel);
+  border: 1px solid var(--scene-edge, var(--border));
+  border-inline-start: 3px double var(--accent);
+  background: linear-gradient(
+    105deg,
+    var(--scene-paper, var(--surface-panel)),
+    var(--surface-inset)
+  );
   margin-block: 0 1rem;
 }
 .transmission svg,
@@ -73,11 +78,14 @@ defineProps<{
   content: '';
   pointer-events: none;
   position: absolute;
-  inset: auto 0 0;
-  height: 1px;
-  background: var(--accent);
-  transform-origin: left;
-  animation: receive 460ms ease-out both;
+  inset: 0;
+  background: linear-gradient(
+    115deg,
+    transparent 42%,
+    var(--scene-glow, var(--border)),
+    transparent 62%
+  );
+  animation: receive var(--scene-cue-duration, 460ms) ease-out both;
 }
 .effect-offset::before {
   content: '';
@@ -100,10 +108,12 @@ defineProps<{
 }
 @keyframes receive {
   from {
-    transform: scaleX(0);
+    transform: translateX(-58%);
+    opacity: 0.8;
   }
   to {
-    transform: scaleX(1);
+    transform: translateX(58%);
+    opacity: 0;
   }
 }
 @keyframes frame-offset {

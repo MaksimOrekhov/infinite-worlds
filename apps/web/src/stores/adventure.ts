@@ -15,6 +15,10 @@ import {
   narrativeApi,
   RequestError,
 } from '../api/campaigns'
+import {
+  committedPresentation,
+  type CommittedPresentation,
+} from '../presentation/effects'
 
 const recoveryPrefix = 'infinite-worlds.turn.v1:'
 const draftPrefix = 'infinite-worlds.draft.v1:'
@@ -65,7 +69,7 @@ export const useAdventure = defineStore('adventure', () => {
   const view = shallowRef<ClientCampaignView>()
   const settings = shallowRef<NarrativeSettings>()
   const progress = shallowRef<TurnProgress>()
-  const recent = shallowRef<ClientScene>()
+  const recent = shallowRef<CommittedPresentation>()
   const phase = ref<Phase>('idle')
   const notice = ref('')
   const draft = ref('')
@@ -202,7 +206,8 @@ export const useAdventure = defineStore('adventure', () => {
     entry: Extract<Recovery, { state: 'committed' }>,
   ) {
     const { request, scene, animate } = entry
-    const previousVersion = view.value?.scene.worldVersion ?? -1
+    const previous = view.value
+    const previousVersion = previous?.scene.worldVersion ?? -1
     phase.value = 'syncing'
     await synchronize(session)
     if (!isCurrent(session)) return
@@ -215,7 +220,7 @@ export const useAdventure = defineStore('adventure', () => {
       previousVersion < scene.worldVersion &&
       view.value.scene.worldVersion === scene.worldVersion
     )
-      recent.value = scene
+      recent.value = committedPresentation(previous, view.value)
   }
 
   async function finishRejection(session: Session, entry: Recovery) {

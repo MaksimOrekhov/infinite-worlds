@@ -12,7 +12,10 @@ import SceneCue from '../narrative/SceneCue.vue'
 import SceneRenderer from '../narrative/SceneRenderer.vue'
 import GameDialog from '../ui/GameDialog.vue'
 
-const props = defineProps<{ campaign: ClientCampaignView }>()
+const props = defineProps<{
+  campaign: ClientCampaignView
+  epilogue?: boolean
+}>()
 const pageSize = 12
 const scenes = ref<ClientScene[]>([])
 const cursor = ref(-1)
@@ -77,7 +80,8 @@ function location(scene: ClientScene) {
     <template #trigger>
       <button
         type="button"
-        class="rail-button"
+        :class="epilogue ? 'ui-button' : 'rail-button'"
+        :data-kind="epilogue ? 'primary' : undefined"
       >
         <BookOpen
           :size="18"

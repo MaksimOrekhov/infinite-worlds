@@ -6,6 +6,7 @@ import {
   ChevronDown,
   Clock3,
   Compass,
+  Feather,
   MapPin,
   SlidersHorizontal,
   UsersRound,
@@ -30,9 +31,16 @@ import { themes, usePreferences } from '../stores/preferences'
 const route = useRoute()
 const adventure = useAdventure()
 const preferences = usePreferences()
-const { playing, sequence, timing, replay, showAll } = useScenePresentation()
+const { playing, sequence, timing, activeCues, present, showAll } =
+  useScenePresentation()
 const campaignId = computed(() => String(route.params.campaignId))
 const scene = computed(() => adventure.view?.scene)
+const status = computed(() => adventure.view?.status)
+const hasKnownContext = computed(() =>
+  Boolean(
+    adventure.view?.knownNpcs.length || adventure.view?.knownLocations.length,
+  ),
+)
 const theme = computed(
   () =>
     preferences.overrides[campaignId.value] ??
@@ -56,6 +64,7 @@ const showMockHelp = computed(
     adventure.view?.status === 'active' && adventure.settings?.mode === 'mock',
 )
 const draftInput = ref<HTMLTextAreaElement>()
+const epilogueTitle = ref<HTMLHeadingElement>()
 const compactViewport = window.matchMedia('(max-width: 56rem)')
 const compact = ref(compactViewport.matches)
 function updateLayout(event: MediaQueryListEvent) {
@@ -73,8 +82,18 @@ watch(
 watch([() => scene.value?.worldVersion, theme], showAll)
 watch(
   () => adventure.recent,
-  (result) => {
-    if (result?.worldVersion === scene.value?.worldVersion) replay()
+  async (result) => {
+    if (
+      result &&
+      result.campaignId === campaignId.value &&
+      result.worldVersion === scene.value?.worldVersion
+    ) {
+      present(result)
+      if (result.cues.has('completed')) {
+        await nextTick()
+        epilogueTitle.value?.focus()
+      }
+    }
   },
 )
 onMounted(() => {
@@ -107,6 +126,8 @@ function choose(choiceId: string) {
   <div
     class="adventure"
     :data-world-version="scene?.worldVersion"
+    :data-campaign-status="status"
+    :style="{ '--scene-cue-duration': timing.duration + 's' }"
   >
     <SceneAtmosphere />
     <header class="adventure-header">
@@ -153,6 +174,7 @@ function choose(choiceId: string) {
         </RouterLink>
         <div class="rail-links">
           <CampaignJournal
+            v-if="status !== 'completed'"
             :key="campaignId"
             :campaign="adventure.view"
           />
@@ -245,7 +267,34 @@ function choose(choiceId: string) {
         </div>
       </nav>
       <main class="adventure-current">
-        <header class="scene-header">
+        <header
+          v-if="status === 'completed'"
+          class="epilogue-header"
+          :data-presentation-cue="
+            activeCues.has('completed') ? 'completed' : undefined
+          "
+        >
+          <div
+            class="epilogue-mark"
+            aria-hidden="true"
+          >
+            <WorldMark />
+          </div>
+          <h1
+            ref="epilogueTitle"
+            tabindex="-1"
+          >
+            Эпилог
+          </h1>
+          <p class="meta">{{ location }}</p>
+        </header>
+        <header
+          v-else
+          class="scene-header"
+          :data-presentation-cue="
+            activeCues.has('location') ? 'location' : undefined
+          "
+        >
           <p class="scene-context meta">
             <MapPin
               :size="15"
@@ -261,7 +310,7 @@ function choose(choiceId: string) {
         >
           <SceneCue
             v-if="scene.cue?.effect === 'transmission'"
-            :playing="playing"
+            :playing="activeCues.has('transmission')"
             :glitch="preferences.glitch && theme === 'psychological-horror'"
           />
           <SceneRenderer
@@ -270,7 +319,8 @@ function choose(choiceId: string) {
             :sequence="sequence"
             :duration="timing.duration"
             :interval="timing.interval"
-            :shift="theme === 'sci-fi' ? 5 : 0"
+            :shift="theme === 'psychological-horror' ? 3 : 7"
+            :cues="activeCues"
           />
         </section>
         <div
@@ -284,17 +334,20 @@ function choose(choiceId: string) {
           />
         </div>
         <section
-          v-if="adventure.view.status === 'active'"
+          v-if="status === 'active'"
           class="scene-actions"
-          aria-labelledby="scene-actions-heading"
+          aria-label="Действия игрока"
         >
           <h2
-            id="scene-actions-heading"
+            v-if="scene.choices.length"
             class="meta"
           >
             Возможные действия
           </h2>
-          <div class="choice-list">
+          <div
+            v-if="scene.choices.length"
+            class="choice-list"
+          >
             <button
               v-for="choice in scene.choices"
               :key="choice.id"
@@ -303,21 +356,26 @@ function choose(choiceId: string) {
               :disabled="!canAct"
               @click="choose(choice.id)"
             >
-              {{ choice.label }}
               <ArrowRight
-                :size="15"
+                :size="17"
                 aria-hidden="true"
               />
+              <span>{{ choice.label }}</span>
             </button>
           </div>
           <form
             class="action-form"
+            :data-pending="adventure.busy ? 'true' : undefined"
             @submit.prevent="freeText"
           >
             <label
               for="draft-action"
-              class="sr-only"
+              class="meta action-label"
             >
+              <Feather
+                :size="15"
+                aria-hidden="true"
+              />
               Ваше действие
             </label>
             <textarea
@@ -345,25 +403,32 @@ function choose(choiceId: string) {
             </button>
           </form>
         </section>
+        <div
+          v-else-if="status === 'completed'"
+          class="epilogue-actions"
+        >
+          <CampaignJournal
+            :key="campaignId"
+            :campaign="adventure.view"
+            epilogue
+          />
+          <RouterLink
+            :to="{ name: 'library' }"
+            class="ui-button"
+          >
+            Вернуться в библиотеку
+          </RouterLink>
+        </div>
         <section
           v-else
           class="campaign-ending"
-          :data-status="adventure.view.status"
+          data-status="unsupported"
         >
           <WorldMark />
-          <h2>
-            {{
-              adventure.view.status === 'completed'
-                ? 'Расследование завершено'
-                : 'Кампания доступна для чтения'
-            }}
-          </h2>
+          <h2>Кампания доступна для чтения</h2>
           <p>
-            {{
-              adventure.view.status === 'completed'
-                ? 'Подтверждённые сцены и раскрытые улики сохранены в журнале.'
-                : 'Сохранение использует неподдерживаемую версию сценария. Подтверждённые сцены доступны в журнале.'
-            }}
+            Сохранение использует неподдерживаемую версию сценария.
+            Подтверждённые сцены доступны в журнале.
           </p>
           <RouterLink
             :to="{ name: 'library' }"
@@ -441,6 +506,54 @@ function choose(choiceId: string) {
             </li>
           </ul>
         </details>
+        <section
+          v-if="hasKnownContext"
+          class="known-context"
+          aria-label="Известные места и персонажи"
+        >
+          <template v-if="adventure.view.knownNpcs.length">
+            <h2 class="meta">
+              <UsersRound
+                :size="16"
+                aria-hidden="true"
+              />
+              Персонажи
+            </h2>
+            <ul>
+              <li
+                v-for="person in adventure.view.knownNpcs.slice(0, 3)"
+                :key="person.id"
+              >
+                {{ person.name }}
+              </li>
+            </ul>
+          </template>
+          <template v-if="adventure.view.knownLocations.length">
+            <h2 class="meta">
+              <Compass
+                :size="16"
+                aria-hidden="true"
+              />
+              Локации
+            </h2>
+            <ul>
+              <li
+                v-for="place in adventure.view.knownLocations.slice(0, 3)"
+                :key="place.id"
+              >
+                <span
+                  :aria-current="
+                    place.id === adventure.view.location?.id
+                      ? 'location'
+                      : undefined
+                  "
+                >
+                  {{ place.name }}
+                </span>
+              </li>
+            </ul>
+          </template>
+        </section>
         <div class="presentation-context">
           <p class="theme-label">{{ themes[theme] }}</p>
           <button
