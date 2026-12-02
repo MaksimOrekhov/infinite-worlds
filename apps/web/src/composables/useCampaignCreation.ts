@@ -12,6 +12,7 @@ import {
   describeError,
   RequestError,
 } from '../api/campaigns'
+import { creationPresets } from '../presentation/creation-art'
 
 const pendingKey = 'infinite-worlds.creation.pending'
 const draftKey = 'infinite-worlds.creation.draft'
@@ -74,38 +75,8 @@ function describeCreationFailure(
   }
   return recovery ? description + ' ' + action[recovery] : description
 }
-const presets = [
-  {
-    setting: 'Ремонтная мастерская',
-    genre: 'Бытовая драма',
-    theme: 'Доверие и ответственность',
-    atmosphere: 'Тепло и напряжённо',
-    role: 'Координатор мастерской',
-  },
-  {
-    setting: 'Мобильная обсерватория',
-    genre: 'Научная фантастика',
-    theme: 'Полевое исследование',
-    atmosphere: 'Открытие и тишина',
-    role: 'Наблюдатель экспедиции',
-  },
-  {
-    setting: 'Артель в городе каналов',
-    genre: 'Политическая драма',
-    theme: 'Будущее общей пристани',
-    atmosphere: 'Сдержанно и остро',
-    role: 'Представитель артели',
-  },
-  {
-    setting: 'Станция на горном перевале',
-    genre: 'Приключение',
-    theme: 'Неожиданная договорённость',
-    atmosphere: 'Светло и тревожно',
-    role: 'Проводник группы',
-  },
-] as const
 const defaults: CampaignBrief = {
-  ...presets[0],
+  ...creationPresets[0].fields,
   difficulty: 'standard',
   duration: 'short',
   language: 'ru',
@@ -154,6 +125,12 @@ export function useCampaignCreation(
     if (status.value?.status !== 'failed') return ''
     if (status.value.recovery === 'recover_background')
       return 'Проверить результат генерации'
+    if (
+      status.value.recovery &&
+      status.value.recovery !== 'resume_opening' &&
+      status.value.recovery !== 'resubmit'
+    )
+      return ''
     if (!status.value.error.retryable) return ''
     return status.value.recovery === 'resume_opening'
       ? 'Продолжить со стартовой сцены'
@@ -166,15 +143,15 @@ export function useCampaignCreation(
     if (busy.value || !active.value) return
     const request = active.value
     const signal = connection.signal
+    const recover =
+      status.value?.status === 'failed' &&
+      status.value.recovery === 'recover_background'
     busy.value = true
     error.value = ''
     missing.value = false
+    status.value = undefined
     try {
-      if (
-        submit &&
-        status.value?.status === 'failed' &&
-        status.value.recovery === 'recover_background'
-      )
+      if (submit && recover)
         status.value = await campaignCreationApi.recover(
           request.idempotencyKey,
           signal,
@@ -238,12 +215,12 @@ export function useCampaignCreation(
   }
   function surprise() {
     if (active.value) return
-    const choices = presets.filter(
-      ({ setting }) => setting !== brief.value.setting,
+    const choices = creationPresets.filter(
+      ({ fields }) => fields.setting !== brief.value.setting,
     )
     Object.assign(
       brief.value,
-      choices[Math.floor(Math.random() * choices.length)],
+      choices[Math.floor(Math.random() * choices.length)]?.fields,
     )
   }
   onMounted(() => {

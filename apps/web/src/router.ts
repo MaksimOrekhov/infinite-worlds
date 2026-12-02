@@ -12,6 +12,11 @@ export const router = createRouter({
       component: () => import('./pages/NewCampaign.vue'),
     },
     {
+      path: '/demos',
+      name: 'demo-campaigns',
+      component: () => import('./pages/DemoCampaigns.vue'),
+    },
+    {
       path: '/worlds',
       name: 'library',
       component: () => import('./pages/WorldLibrary.vue'),

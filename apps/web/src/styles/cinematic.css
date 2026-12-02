@@ -1,0 +1,146 @@
+.cinematic-surface {
+  --film-base: #100e12;
+  --film-panel: #201a20;
+  --film-text: #f5edde;
+  --film-muted: #c1b6ad;
+  --film-accent: #ecc08b;
+  --film-on-accent: #23160e;
+  --film-line: #685249;
+  --film-aura: #a76039;
+  --film-trail: #60445d;
+  --film-lumen: #ffd5a1;
+  --film-gutter: clamp(1.125rem, 5vw, 5rem);
+  --film-frame-max: 85rem;
+  --film-header-height: 4.55rem;
+  --film-ease: cubic-bezier(0.19, 0.75, 0.3, 1);
+  --film-entry: 720ms;
+  color: var(--film-text);
+  background-color: var(--film-base);
+  --focus-ring: var(--film-accent);
+}
+
+.cinematic-surface[data-art='sci-fi'],
+.cinematic-surface [data-art='sci-fi'] {
+  --film-base: #09171b;
+  --film-panel: #12282d;
+  --film-text: #ecf5f2;
+  --film-muted: #b6cccd;
+  --film-accent: #a3e6e3;
+  --film-on-accent: #0a2427;
+  --film-line: #4b7376;
+  --film-aura: #287c86;
+  --film-trail: #2f3466;
+  --film-lumen: #a0ffeb;
+}
+
+.cinematic-surface[data-art='psychological-horror'],
+.cinematic-surface [data-art='psychological-horror'] {
+  --film-base: #0c0e0e;
+  --film-panel: #1d2020;
+  --film-text: #f1e9db;
+  --film-muted: #c5bdb1;
+  --film-accent: #d7b99b;
+  --film-on-accent: #211713;
+  --film-line: #655b51;
+  --film-aura: #4e625c;
+  --film-trail: #42332d;
+  --film-lumen: #ead9b5;
+}
+
+.cinematic-surface[data-art='runes'],
+.cinematic-surface [data-art='runes'] {
+  --film-accent: #edcb9c;
+  --film-aura: #765443;
+  --film-trail: #3a604c;
+  --film-lumen: #cff3ac;
+}
+
+[data-contrast='high'] .cinematic-surface.cinematic-surface {
+  --film-text: #fffaf0;
+  --film-muted: #eee3d7;
+  --film-base: #0c0c0d;
+  --film-panel: #171718;
+  --film-line: #a59789;
+}
+
+.cinematic-frame {
+  width: min(100% - var(--film-gutter) * 2, var(--film-frame-max));
+  margin-inline: auto;
+}
+
+@media (min-width: 1800px) {
+  .cinematic-surface {
+    --film-frame-max: 145rem;
+    --film-gutter: clamp(3.75rem, 5vw, 9.5rem);
+    --film-header-height: 5.65rem;
+  }
+}
+
+.cinematic-kicker {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  color: var(--film-accent);
+  font: 600 0.76rem/1.5 var(--font-ui);
+  letter-spacing: 0.13em;
+  text-transform: uppercase;
+}
+.cinematic-kicker::before {
+  content: '';
+  width: 1.15rem;
+  height: 1px;
+  flex: none;
+  background: currentColor;
+}
+
+.cinematic-action {
+  display: inline-flex;
+  min-height: 2.85rem;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.62rem 0.95rem;
+  text-align: start;
+  border: 1px solid var(--film-line);
+  color: var(--film-text);
+  background: transparent;
+  font-weight: 600;
+  transition:
+    background var(--duration-ui) var(--film-ease),
+    color var(--duration-ui) var(--film-ease),
+    border-color var(--duration-ui) var(--film-ease);
+}
+.cinematic-action svg {
+  flex: none;
+  transition: transform var(--duration-ui) var(--film-ease);
+}
+.cinematic-action:not(:disabled):hover {
+  border-color: var(--film-accent);
+  background: var(--film-panel);
+}
+.cinematic-action:not(:disabled):hover svg {
+  transform: translateX(0.19rem);
+}
+.cinematic-action[data-kind='primary'] {
+  border-color: var(--film-accent);
+  color: var(--film-on-accent);
+  background: var(--film-accent);
+}
+.cinematic-action[data-kind='primary']:not(:disabled):hover {
+  background: color-mix(in srgb, var(--film-accent) 74%, var(--film-text));
+}
+
+[data-motion='on'] .cinematic-enter {
+  animation: cinematic-entry var(--film-entry) var(--film-ease) backwards;
+}
+@keyframes cinematic-entry {
+  from {
+    transform: translateY(0.85rem);
+    opacity: 0.62;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-motion='on'] .cinematic-enter {
+    animation: none;
+  }
+}
