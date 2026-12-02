@@ -104,7 +104,7 @@ export function resolveTurn(
       disclosedText: text,
       eventSeq: seq,
     })
-    if (factId === scenario.seed.storyBible.mysteryFactId) {
+    if (factId === scenario.seed.storyBible?.mysteryFactId) {
       record('conflict.resolved', { factId }, seq, {
         visibility: 'required',
         kind: 'resolved',

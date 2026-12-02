@@ -15,10 +15,12 @@ import { z } from 'zod'
 import { applyChange } from './changes.ts'
 import {
   type CampaignSeed,
+  type GeneratedSeed,
   type FailureCode,
   type TurnAttempt,
   type TurnCommit,
   campaignSeedSchema,
+  generatedSeedSchema,
   choicePlansSchema,
   failureCodeSchema,
   idSchema,
@@ -29,6 +31,14 @@ import {
 import { openMigratedDatabase, resolveDatabasePath } from './database.ts'
 import { StorageError, storageOperation } from './errors.ts'
 import { createFinance } from './finance.ts'
+import {
+  campaignDefinitionSchema,
+  checkDefinitionReferences,
+  emptyNarrativeState,
+  narrativeStateSchema,
+  type CampaignDefinition,
+} from '../game/campaign-definition.ts'
+import { compileCampaign } from '../game/compiled-campaign.ts'
 import { loadScene, projectScene, readPublicCampaign } from './projection.ts'
 import {
   readCampaignList,
@@ -37,6 +47,7 @@ import {
 } from './game-reads.ts'
 import {
   assignments,
+  campaignDefinitions,
   campaigns,
   facts,
   locations,
@@ -140,13 +151,36 @@ export function openCampaignStorage(
       sqlite.close()
     },
 
-    createCampaign(input: CampaignSeed) {
+    createCampaign(
+      input: CampaignSeed | GeneratedSeed,
+      definition?: CampaignDefinition,
+    ) {
       return storageOperation(() => {
-        const seed = campaignSeedSchema.parse(input)
+        const generated =
+          definition && campaignDefinitionSchema.parse(definition)
+        if (generated) {
+          try {
+            checkDefinitionReferences(generated)
+          } catch {
+            throw new StorageError('invalid_input')
+          }
+        }
+        const seed = generated
+          ? {
+              ...generatedSeedSchema.parse({
+                ...compileCampaign(input.id, generated, input.settings.language)
+                  .seed,
+                id: input.id,
+                scene: input.scene,
+                choicePlans: input.choicePlans,
+              }),
+              storyBible: undefined,
+            }
+          : campaignSeedSchema.parse(input)
         const campaignId = seed.id
         const backdropIds = new Set(seed.facts.map(({ id }) => id))
         if (
-          seed.storyBible.backdropFactIds.some((id) => !backdropIds.has(id))
+          seed.storyBible?.backdropFactIds.some((id) => !backdropIds.has(id))
         ) {
           throw new StorageError('invalid_input')
         }
@@ -183,20 +217,30 @@ export function openCampaignStorage(
                 .values({ ...fact, campaignId })
                 .run()
             }
-            const {
-              backdropFactIds,
-              planningNotes,
-              mysteryFactId,
-              schemaVersion,
-            } = seed.storyBible
-            tx.insert(storyBibles)
-              .values({
-                campaignId,
+            if (seed.storyBible) {
+              const {
+                backdropFactIds,
+                planningNotes,
                 mysteryFactId,
                 schemaVersion,
-                outline: { backdropFactIds, planningNotes },
-              })
-              .run()
+              } = seed.storyBible
+              tx.insert(storyBibles)
+                .values({
+                  campaignId,
+                  mysteryFactId,
+                  schemaVersion,
+                  outline: { backdropFactIds, planningNotes },
+                })
+                .run()
+            }
+            if (generated)
+              tx.insert(campaignDefinitions)
+                .values({
+                  campaignId,
+                  definition: generated,
+                  narrative: emptyNarrativeState(),
+                })
+                .run()
             for (const knowledge of seed.npcKnowledge) {
               tx.insert(npcKnowledge)
                 .values({ ...knowledge, campaignId })
@@ -358,12 +402,21 @@ export function openCampaignStorage(
             .from(storyBibles)
             .where(eq(storyBibles.campaignId, campaignId))
             .get()
-          if (!bible) {
+          const generated = tx
+            .select()
+            .from(campaignDefinitions)
+            .where(eq(campaignDefinitions.campaignId, campaignId))
+            .get()
+          if (!bible && !generated) {
             throw new StorageError('unavailable')
           }
           return {
             campaign,
             storyBible: bible,
+            ...(generated && {
+              definition: campaignDefinitionSchema.parse(generated.definition),
+              narrative: narrativeStateSchema.parse(generated.narrative),
+            }),
             locations: tx
               .select()
               .from(locations)

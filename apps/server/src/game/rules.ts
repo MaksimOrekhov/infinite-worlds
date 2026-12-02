@@ -1,6 +1,7 @@
 import { type ActionPlan, type Command } from './action-plan.ts'
 import { GameError } from './game-error.ts'
 import { type GameWorld, type Scenario, stableId } from './model.ts'
+import { meetsConditions } from './compiled-campaign.ts'
 
 type PlayerKnowledge = { playerKnowledge: readonly { factId: string }[] }
 
@@ -82,8 +83,9 @@ export function mayExecute(
       return command.locationId === here
     case 'move':
       return scenario.routes.some(
-        ({ from, to, requires }) =>
+        ({ from, to, requires, conditions }) =>
           (!requires || knownByPlayer(world, requires)) &&
+          (!conditions || meetsConditions(world, conditions)) &&
           ((from === here && to === command.destinationId) ||
             (to === here && from === command.destinationId)),
       )
@@ -127,8 +129,13 @@ export function mayExecute(
   }
 }
 
-export function conflictResolved(world: PlayerKnowledge, scenario: Scenario) {
-  return knownByPlayer(world, scenario.seed.storyBible.mysteryFactId)
+export function conflictResolved(
+  world: PlayerKnowledge & Pick<GameWorld, 'narrative'>,
+  scenario: Scenario,
+) {
+  if (scenario.generated) return Boolean(world.narrative?.ending)
+  const mystery = scenario.seed.storyBible?.mysteryFactId
+  return mystery !== undefined && knownByPlayer(world, mystery)
 }
 
 export function sceneChoices(world: GameWorld, scenario: Scenario) {

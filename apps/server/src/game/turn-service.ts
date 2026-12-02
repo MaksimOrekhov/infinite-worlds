@@ -23,6 +23,7 @@ import {
 } from '../storage/contracts.ts'
 import { StorageError } from '../storage/errors.ts'
 import { findScenario } from './fixtures.ts'
+import { compileCampaign } from './compiled-campaign.ts'
 import { GameError } from './game-error.ts'
 import { initialWorld, type GameWorld } from './model.ts'
 import {
@@ -240,10 +241,17 @@ export function createTurnService(
           checkDeadline()
           const snapshot = storage.loadWorld(campaignId, attempt)
           if (!snapshot) throw new StorageError('campaign_missing')
-          const game = campaignSettingsSchema.parse(
+          const settings = campaignSettingsSchema.parse(
             snapshot.campaign.settings,
-          ).scenario
-          const scenario = game && findScenario(game.key, game.version)
+          )
+          const game = settings.scenario
+          const scenario = snapshot.definition
+            ? compileCampaign(
+                campaignId,
+                snapshot.definition,
+                settings.language,
+              )
+            : game && findScenario(game.key, game.version)
           if (!scenario) throw new GameError('unsupported_campaign')
           const world: GameWorld = snapshot
           if (conflictResolved(world, scenario))

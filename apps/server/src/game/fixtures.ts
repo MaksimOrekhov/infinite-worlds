@@ -1,6 +1,6 @@
 import { type ScenarioKey } from '@infinite-worlds/contracts'
 import { type CampaignSeed } from '../storage/contracts.ts'
-import { type Scenario, stableId } from './model.ts'
+import { type LegacyScenario, stableId } from './model.ts'
 
 function definitions(
   key: ScenarioKey,
@@ -66,7 +66,7 @@ const ship = definitions(
 )
 const s = ship.id
 
-export const southernRange: Scenario = {
+export const southernRange: LegacyScenario = {
   introduction:
     'Вы дежурный следователь на исследовательском корабле «Южный створ». После сбоя в отчёте экспедиции пропала телеметрия. До передачи вахты нужно выяснить, что случилось с записью.',
   seed: {
@@ -187,7 +187,7 @@ const archive = definitions(
 )
 const a = archive.id
 
-export const municipalArchive: Scenario = {
+export const municipalArchive: LegacyScenario = {
   introduction:
     'Вы сотрудник муниципального архива. Посетитель запросил опись фонда, но в каталоге её нет на указанном месте. Найдите опись, чтобы выдать дело по запросу.',
   seed: {
@@ -252,7 +252,7 @@ const scenarios = {
 export function findScenario(
   key: string,
   version: number,
-): Scenario | undefined {
+): LegacyScenario | undefined {
   if (
     version === 1 &&
     (key === 'southern-range' || key === 'municipal-archive')

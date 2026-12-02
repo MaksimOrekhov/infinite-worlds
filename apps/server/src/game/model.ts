@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto'
 import { type CampaignSeed } from '../storage/contracts.ts'
+import {
+  type CampaignDefinition,
+  type NarrativeState,
+} from './campaign-definition.ts'
 
 export function stableId(namespace: string, key: string | number) {
   const hex = createHash('sha256')
@@ -9,9 +13,17 @@ export function stableId(namespace: string, key: string | number) {
 }
 
 export type Scenario = {
-  seed: Omit<CampaignSeed, 'id' | 'scene' | 'choicePlans'>
+  seed: Omit<CampaignSeed, 'id' | 'scene' | 'choicePlans' | 'storyBible'> & {
+    storyBible?: CampaignSeed['storyBible']
+  }
+  generated?: CampaignDefinition
   introduction: string
-  routes: readonly { from: string; to: string; requires?: string }[]
+  routes: readonly {
+    from: string
+    to: string
+    requires?: string
+    conditions?: CampaignDefinition['routes'][number]['requires']
+  }[]
   inspections: readonly {
     locationId: string
     factId: string
@@ -61,6 +73,10 @@ export type Scenario = {
   disclosures: Readonly<Record<string, string>>
 }
 
+export type LegacyScenario = Scenario & {
+  seed: Omit<CampaignSeed, 'id' | 'scene' | 'choicePlans'>
+}
+
 export type Assignment = {
   id: string
   npcId: string
@@ -108,10 +124,16 @@ export type GameWorld = {
   }[]
   assignments: Assignment[]
   scheduledEvents: ScheduledEvent[]
+  narrative?: NarrativeState
+  relationships?: CampaignSeed['relationships']
   lastEventSeq: number
 }
 
-export function initialWorld(seed: CampaignSeed): GameWorld {
+export function initialWorld(
+  seed: Omit<CampaignSeed, 'storyBible'> & {
+    storyBible?: CampaignSeed['storyBible']
+  },
+): GameWorld {
   return {
     campaign: {
       id: seed.id,

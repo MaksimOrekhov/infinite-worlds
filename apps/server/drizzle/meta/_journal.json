@@ -29,6 +29,13 @@
       "when": 1796192615112,
       "tag": "0003_openai_usage_budget",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1796201834340,
+      "tag": "0004_campaign_definitions",
+      "breakpoints": true
     }
   ]
 }

@@ -60,6 +60,12 @@ export const locations = sqliteTable(
   ],
 )
 
+export const campaignDefinitions = sqliteTable('campaign_definitions', {
+  campaignId: campaignId().primaryKey(),
+  definition: json('definition_json'),
+  narrative: json('narrative_json'),
+})
+
 export const npcs = sqliteTable(
   'npcs',
   {

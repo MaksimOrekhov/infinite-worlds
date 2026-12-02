@@ -93,6 +93,9 @@ export const campaignSeedSchema = z.strictObject({
   choicePlans: choicePlansSchema.optional(),
 })
 
+export const generatedSeedSchema = campaignSeedSchema.omit({ storyBible: true })
+export type GeneratedSeed = z.input<typeof generatedSeedSchema>
+
 export const worldChangeSchema = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('npc.move'),

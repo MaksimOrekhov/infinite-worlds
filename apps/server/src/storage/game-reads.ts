@@ -10,10 +10,15 @@ import { z } from 'zod'
 import { findScenario } from '../game/fixtures.ts'
 import { stableId } from '../game/model.ts'
 import { conflictResolved } from '../game/rules.ts'
+import {
+  campaignDefinitionSchema,
+  narrativeStateSchema,
+} from '../game/campaign-definition.ts'
 import { campaignSettingsSchema } from './contracts.ts'
 import { readPublicCampaign } from './projection.ts'
 import {
   assignments,
+  campaignDefinitions,
   campaigns,
   locations,
   npcs,
@@ -28,6 +33,17 @@ function readStatus(
   campaignId: string,
   settings: z.infer<typeof campaignSettingsSchema>,
 ): CampaignStatus {
+  const generated = db
+    .select()
+    .from(campaignDefinitions)
+    .where(eq(campaignDefinitions.campaignId, campaignId))
+    .get()
+  if (generated) {
+    const definition = campaignDefinitionSchema.safeParse(generated.definition)
+    const narrative = narrativeStateSchema.safeParse(generated.narrative)
+    if (!definition.success || !narrative.success) return 'unsupported'
+    return narrative.data.ending ? 'completed' : 'active'
+  }
   const pinned = settings.scenario
   const scenario = pinned && findScenario(pinned.key, pinned.version)
   if (!scenario) return 'unsupported'
