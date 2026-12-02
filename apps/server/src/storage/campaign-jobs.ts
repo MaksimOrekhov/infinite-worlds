@@ -58,9 +58,13 @@ export function createCampaignJobs(
       recover_until: number
       auto_polls: number
       manual_polls: number
+      candidate_available: number
+      candidate_expires_at: number | null
     }
   >(`
-    SELECT g.state, g.remote_status, g.deadline_at, g.recover_until, g.auto_polls, g.manual_polls
+    SELECT g.state, g.remote_status, COALESCE(g.auto_deadline_at, g.deadline_at) AS deadline_at, g.recover_until, g.auto_polls, g.manual_polls,
+      g.candidate_json IS NOT NULL AS candidate_available,
+      COALESCE(g.candidate_expires_at, u.completed_at + 86400000) AS candidate_expires_at
     FROM background_generations g JOIN usage_records u
       ON u.campaign_id = g.campaign_id AND u.operation_id = g.operation_id
     WHERE g.job_id = ? AND u.attempt_no = ?
@@ -73,7 +77,13 @@ export function createCampaignJobs(
     const remote = background.get(job.id, job.attempt_no)
     const now = clock()
     const active = job.status === 'pending' && (job.lease_until ?? 0) > now
-    if (remote?.state === 'staged')
+    const candidateAvailable =
+      remote?.candidate_available === 1 &&
+      (remote.candidate_expires_at ?? 0) > now
+    if (
+      remote?.state === 'staged' &&
+      (active || job.checkpoint_json || candidateAvailable)
+    )
       return {
         status: 'pending',
         stage: job.checkpoint_json ? 'opening' : 'validating',
@@ -144,13 +154,15 @@ export function createCampaignJobs(
       ...(diagnostic && { diagnostic }),
       recovery: billing.blocking
         ? 'reconcile'
-        : billing.accepted
-          ? 'edit_reserved'
-          : !retryable
-            ? 'unavailable'
-            : job.checkpoint_json
-              ? 'resume_opening'
-              : 'resubmit',
+        : remote?.state === 'needs_review' && candidateAvailable
+          ? 'candidate_review'
+          : billing.accepted
+            ? 'edit_reserved'
+            : !retryable
+              ? 'unavailable'
+              : job.checkpoint_json
+                ? 'resume_opening'
+                : 'resubmit',
     }
   }
 

@@ -4,13 +4,22 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { buildApp } from '../src/app.ts'
-import { campaignProfiles, loadAiConfig } from '../src/ai/config.ts'
+import {
+  visualPassportSchema,
+  visualVariants,
+} from '@infinite-worlds/contracts'
+import {
+  campaignProfiles,
+  loadAiConfig,
+  qualityProfiles,
+} from '../src/ai/config.ts'
 import {
   backgroundRequest,
   requestDigest,
   tokenCountRequest,
 } from '../src/ai/wire.ts'
-import { usageSchema } from '../src/ai/pricing.ts'
+import { maximumCost, usageSchema } from '../src/ai/pricing.ts'
+import { normalizeCampaignCandidate } from '../src/game/campaign-definition.ts'
 import { openCampaignStorage } from '../src/storage/campaign-storage.ts'
 import {
   backupDatabase,
@@ -21,6 +30,8 @@ import {
   backgroundResponse,
   creatorEnvironment,
   offlineCampaignTransport,
+  type OfflineBody,
+  qualityEnvironment,
   ResponseSse,
   sampleBrief,
 } from './creation-transport.ts'
@@ -98,10 +109,11 @@ afterEach(async () => {
 
 function fixture(
   options: {
+    environment?: NodeJS.ProcessEnv
     count?: (phase: string) => Response | undefined
     start?: () => Response | Promise<Response>
     retrieve?: (n: number) => Response | Promise<Response>
-    opening?: () => Response | Promise<Response>
+    opening?: (body: OfflineBody) => Response | Promise<Response>
   } = {},
 ) {
   const sent: { method: string; url: string; body: unknown }[] = []
@@ -114,7 +126,7 @@ function fixture(
           options.start?.() ??
           backgroundResponse(body.model, responseId, undefined, 'queued', null)
         )
-      if (phase === 'iw_opening_v1') return options.opening?.()
+      if (phase === 'iw_opening_v1') return options.opening?.(body)
     },
   })
   const fetch: typeof globalThis.fetch = async (url, init) => {
@@ -134,7 +146,13 @@ function fixture(
     }
     return foreground.fetch(url, init)
   }
-  app = buildApp(creatorEnvironment, { databasePath, aiTransport: { fetch } })
+  app = buildApp(
+    { ...creatorEnvironment, ...options.environment },
+    {
+      databasePath,
+      aiTransport: { fetch },
+    },
+  )
   return {
     sent,
     counts: () =>
@@ -285,6 +303,119 @@ it('recovers an existing response after a transport loss and a restart without a
   })
 })
 
+it('fully funds all five phases of the fixed Quality First profile', () => {
+  const config = loadAiConfig(qualityEnvironment)
+  expect(config).toMatchObject({
+    mode: 'openai',
+    qualityFirst: true,
+    budget: {
+      request: 92160000n,
+      turn: 122880000n,
+      work: {
+        generate: 286720000n,
+        opening: 61440000n,
+        creation: 348160000n,
+        direct: 71680000n,
+        director: 143360000n,
+      },
+      concurrency: 1,
+      maxAttempts: 1,
+    },
+  })
+  expect(qualityProfiles).toEqual({
+    generate: { model, effort: 'medium', input: 16384, output: 24576 },
+    opening: { model, effort: 'low', input: 8192, output: 4096 },
+    interpret: {
+      model: 'gpt-6.1-terra',
+      effort: 'low',
+      input: 12288,
+      output: 3072,
+    },
+    narrate: { model, effort: 'low', input: 12288, output: 6144 },
+    direct: { model, effort: 'low', input: 12288, output: 4096 },
+  })
+  expect(
+    Object.values(qualityProfiles).map(({ model, input, output }) =>
+      maximumCost(model, input, output),
+    ),
+  ).toEqual([286720000n, 61440000n, 30720000n, 92160000n, 71680000n])
+})
+
+it('recovers a long Quality First generation and a 192 KiB candidate with Pilot selected at restart', async () => {
+  const first = fixture({
+    environment: qualityEnvironment,
+    retrieve: () =>
+      backgroundResponse(model, responseId, undefined, 'in_progress', null),
+  })
+  const key = randomUUID()
+  await submit(key)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(first.sent[1].body).toMatchObject({ max_output_tokens: 24576 })
+  expect(
+    query(`
+      SELECT g.quality_first, g.candidate_limit_bytes,
+        g.deadline_at - j.created_at AS creation_ms,
+        g.auto_deadline_at - u.sent_at AS polling_ms,
+        g.recover_until - u.sent_at AS recovery_ms,
+        u.input_upper, u.reserved_nano
+      FROM background_generations g JOIN campaign_jobs j ON j.id = g.job_id
+      JOIN usage_records u ON u.operation_id = g.operation_id
+    `),
+  ).toEqual({
+    quality_first: 1,
+    candidate_limit_bytes: 196608,
+    creation_ms: 690000,
+    polling_ms: 540000,
+    recovery_ms: 570000,
+    input_upper: 16384,
+    reserved_nano: 286720000,
+  })
+  await vi.advanceTimersByTimeAsync(450_000)
+  expect(await status(key)).toEqual({ status: 'pending', stage: 'in_progress' })
+  await app!.close()
+  const second = fixture({
+    environment: { ...qualityEnvironment, IW_OPENAI_PROFILE: 'pilot' },
+    retrieve: async () => {
+      const upstream = await backgroundResponse(
+        model,
+        responseId,
+        workshop,
+      ).json()
+      const content = upstream.output[0].content[0]
+      content.text += ' '.repeat(196608 - Buffer.byteLength(content.text))
+      return Response.json(upstream)
+    },
+    opening: (body) => {
+      expect(body).toMatchObject({ model, max_output_tokens: 4096 })
+      expect(
+        query(
+          "SELECT input_upper, reserved_nano FROM usage_records WHERE operation = 'opening'",
+        ),
+      ).toEqual({ input_upper: 8192, reserved_nano: 61440000 })
+      const input = JSON.parse(body.input[1].content)
+      expect(input.context).toMatchObject({
+        publicKnowledge: [workshop.facts[0].disclosure],
+        publicLocationDescription: workshop.locations[0].publicDescription,
+      })
+      expect(body.input[1].content).not.toContain(workshop.facts[1].disclosure)
+      expect(body.input[1].content).not.toContain(workshop.facts[1].statement)
+      return ResponseSse(model, { lines: [] })
+    },
+  })
+  await app!.ready()
+  await vi.advanceTimersByTimeAsync(16_000)
+  expect(await status(key)).toMatchObject({ status: 'ready' })
+  expect(first.posts()).toBe(1)
+  expect(second.posts()).toBe(1)
+  expect(second.counts()).toBe(1)
+  expect(second.gets()).toBe(1)
+  expect(
+    query(
+      "SELECT count(*) AS n FROM usage_records WHERE operation = 'generate' AND billing_state = 'settled'",
+    ),
+  ).toEqual({ n: 1 })
+})
+
 it('preserves unknown exposure when the process loses the ID before committing it', async () => {
   const { key } = persistDispatch(false)
   await vi.advanceTimersByTimeAsync(21_000)
@@ -361,7 +492,7 @@ it.each([false, true])(
           responseId,
         },
         undefined,
-        workshop,
+        JSON.stringify(workshop),
       )
       if (checkpoint) storage.background.checkpoint(token, workshop)
       expect(storage.finance.usage()).toMatchObject({
@@ -401,7 +532,7 @@ it('never sends a second opening when the paid opening is lost before publicatio
         responseId,
       },
       undefined,
-      workshop,
+      JSON.stringify(workshop),
     )
     storage.background.checkpoint(token, workshop)
     const { work } = storage.background.get(token)
@@ -624,7 +755,7 @@ it('settles invalid campaign JSON with usage and omits the private definition fr
   await vi.advanceTimersByTimeAsync(10)
   expect(await status(key)).toMatchObject({
     status: 'failed',
-    recovery: 'unavailable',
+    recovery: 'candidate_review',
   })
   expect(JSON.stringify(await status(key))).not.toContain('private')
   expect(
@@ -1466,4 +1597,433 @@ it('opens a copy with a historical settled overrun and active exception without 
     migrated.close()
     original.close()
   }
+})
+
+it('accepts precisely the same 18 version-2 combinations in the emitted schema and local Zod', () => {
+  const request = backgroundRequest(campaignProfiles.generate, {
+    brief: sampleBrief,
+    variety: 'passport-contract',
+  })
+  const schema = JSON.parse(JSON.stringify(request.text.format.schema))
+  expect(request.text.format.strict).toBe(true)
+  const branches = schema.properties.visualPassport.anyOf as Array<{
+    properties: Record<string, { const?: unknown; enum?: unknown[] }>
+    required: string[]
+    additionalProperties: boolean
+  }>
+  const allows = (passport: Record<string, unknown>) =>
+    branches.some(
+      ({ properties, required, additionalProperties }) =>
+        required.every((key) => key in passport) &&
+        Object.entries(passport).every(([key, value]) => {
+          const rule = properties[key]
+          return rule
+            ? 'const' in rule
+              ? rule.const === value
+              : rule.enum?.includes(value)
+            : additionalProperties
+        }),
+    )
+  const variants = Object.values(visualVariants).flat()
+  let verified = 0
+  for (const [presetId, allowed] of Object.entries(visualVariants)) {
+    const v1 = { schemaVersion: 1, presetId }
+    expect(allows(v1)).toBe(true)
+    expect(visualPassportSchema.safeParse(v1).success).toBe(true)
+    for (const variantId of variants) {
+      const expected = [...allowed].includes(variantId as never)
+      const passport = { schemaVersion: 2, presetId, variantId }
+      expect(allows(passport)).toBe(expected)
+      expect(visualPassportSchema.safeParse(passport).success).toBe(expected)
+      if (expected) verified++
+    }
+  }
+  expect(variants).toHaveLength(6)
+  expect(branches).toHaveLength(4)
+  expect(verified).toBe(6)
+})
+
+it.each([
+  [undefined, { schemaVersion: 1, presetId: 'neutral' }],
+  [
+    { schemaVersion: 2, presetId: 'unsupported', variantId: 'folio' },
+    { schemaVersion: 1, presetId: 'neutral' },
+  ],
+  [
+    { schemaVersion: 2, presetId: 'sci-fi' },
+    { schemaVersion: 1, presetId: 'sci-fi' },
+  ],
+  [
+    { schemaVersion: 2, presetId: 'sci-fi', variantId: 'echo' },
+    { schemaVersion: 1, presetId: 'sci-fi' },
+  ],
+  [
+    { schemaVersion: 2, presetId: 'sci-fi', variantId: 'relay' },
+    { schemaVersion: 2, presetId: 'sci-fi', variantId: 'relay' },
+  ],
+  [
+    { schemaVersion: 1, presetId: 'sci-fi' },
+    { schemaVersion: 1, presetId: 'sci-fi' },
+  ],
+])('normalizes only the cosmetic passport %j', (visualPassport, expected) => {
+  const candidate = { ...workshop, visualPassport }
+  const normalized = normalizeCampaignCandidate(candidate)
+  expect(normalized).toEqual({ ...workshop, visualPassport: expected })
+  expect(normalizeCampaignCandidate(normalized)).toBe(normalized)
+  if (visualPassportSchema.safeParse(visualPassport).success)
+    expect(normalized).toBe(candidate)
+})
+
+it('publishes the funded third-generation fixture with a cosmetic mismatch and no repeated generation', async () => {
+  const draft = {
+    ...workshop,
+    visualPassport: { schemaVersion: 2, presetId: 'sci-fi', variantId: 'echo' },
+  }
+  const usage = usageSchema.parse({
+    input_tokens: 5151,
+    output_tokens: 5572,
+    total_tokens: 10723,
+    input_tokens_details: {
+      cached_tokens: 0,
+      cache_write_tokens: 4908,
+      cache_write_tokens_details: { ttl_30m_tokens: 4908, ttl_12h_tokens: 0 },
+    },
+    output_tokens_details: { reasoning_tokens: 719 },
+  })
+  const transport = fixture({
+    count: (phase) =>
+      Response.json({ input_tokens: phase === generate ? 5080 : 350 }),
+    retrieve: () =>
+      backgroundResponse(model, responseId, draft, 'completed', usage),
+    opening: () => {
+      expect(
+        query(
+          "SELECT actual_nano, billing_state FROM usage_records WHERE operation = 'generate'",
+        ),
+      ).toEqual({ actual_nano: 68_476_000, billing_state: 'settled' })
+      expect(
+        query(
+          "SELECT checkpoint_json IS NOT NULL AS ready, json_extract(checkpoint_json, '$.visualPassport.schemaVersion') AS version FROM campaign_jobs",
+        ),
+      ).toEqual({ ready: 1, version: 1 })
+      expect(
+        query(
+          'SELECT candidate_json, candidate_expires_at FROM background_generations',
+        ),
+      ).toEqual({ candidate_json: null, candidate_expires_at: null })
+      return ResponseSse(model, { lines: [] }, tokenUsage)
+    },
+  })
+  const key = randomUUID()
+  await submit(key)
+  await vi.advanceTimersByTimeAsync(3000)
+  const result = await status(key)
+  expect(result).toMatchObject({ status: 'ready' })
+  expect(
+    (await app!.inject('/api/campaigns/' + result.campaignId)).json()
+      .visualPassport,
+  ).toEqual({ schemaVersion: 1, presetId: 'sci-fi' })
+  expect((await submit(key)).json()).toEqual(result)
+  expect(transport.posts()).toBe(2)
+  expect(transport.gets()).toBe(1)
+  expect(
+    query(
+      "SELECT detail FROM ai_finance_audit WHERE event = 'candidate_normalized'",
+    ),
+  ).toEqual({ detail: JSON.stringify({ path: ['visualPassport'] }) })
+})
+
+it('retains the original candidate with settlement and normalizes it offline after restart', async () => {
+  const { key, token } = persistDispatch(true)
+  const draft = {
+    ...workshop,
+    visualPassport: {
+      schemaVersion: 2,
+      presetId: 'neutral',
+      variantId: 'relay',
+    },
+  }
+  const storage = open()
+  try {
+    storage.background.terminal(
+      token,
+      {
+        outcome: 'completed',
+        terminal: true,
+        model,
+        tier: 'default',
+        latencyMs: 1,
+        usage: tokenUsage,
+        responseId,
+      },
+      undefined,
+      JSON.stringify(draft),
+    )
+    expect(storage.background.readCandidate(token)).toEqual(draft)
+    expect(storage.finance.usage()).toMatchObject({ confirmedNano: '1900000' })
+    expect(
+      query('SELECT candidate_expires_at FROM background_generations'),
+    ).toEqual({ candidate_expires_at: Date.now() + 86_400_000 })
+  } finally {
+    storage.close()
+  }
+  await vi.advanceTimersByTimeAsync(21_000)
+  const transport = fixture()
+  await app!.ready()
+  await vi.advanceTimersByTimeAsync(10)
+  const result = await status(key)
+  expect(result).toMatchObject({ status: 'ready' })
+  expect(
+    (await app!.inject('/api/campaigns/' + result.campaignId)).json()
+      .visualPassport,
+  ).toEqual({ schemaVersion: 1, presetId: 'neutral' })
+  expect(transport.gets()).toBe(0)
+  expect(transport.posts()).toBe(1)
+  expect(
+    query(
+      "SELECT COUNT(*) AS n FROM ai_finance_audit a JOIN usage_records u USING (campaign_id, operation_id) WHERE u.operation='generate' AND a.event='settled'",
+    ),
+  ).toEqual({ n: 1 })
+})
+
+it('preserves a rejected candidate privately, never revalidates it in a loop and cleans it after TTL', async () => {
+  const marker = 'private-test-field-value'
+  const first = fixture({
+    start: () =>
+      backgroundResponse(model, responseId, {
+        ...workshop,
+        title: null,
+        field: marker,
+      }),
+  })
+  const key = randomUUID()
+  await submit(key)
+  await vi.advanceTimersByTimeAsync(10)
+  const failure = await status(key)
+  expect(failure).toMatchObject({
+    status: 'failed',
+    error: { retryable: false },
+    recovery: 'candidate_review',
+  })
+  expect(JSON.stringify(failure)).not.toContain(marker)
+  expect((await app!.inject('/api/campaigns')).body).not.toContain(marker)
+  expect(
+    query(
+      'SELECT state, candidate_json LIKE ? AS contains_private FROM background_generations',
+      '%' + marker + '%',
+    ),
+  ).toEqual({ state: 'needs_review', contains_private: 1 })
+  expect(
+    query(
+      'SELECT COUNT(*) AS n FROM ai_finance_audit WHERE detail LIKE ?',
+      '%' + marker + '%',
+    ),
+  ).toEqual({ n: 0 })
+  expect(first.posts()).toBe(1)
+  await app!.close()
+  const restarted = fixture()
+  await app!.ready()
+  await vi.advanceTimersByTimeAsync(8000)
+  expect((await submit(key)).json()).toEqual(failure)
+  expect(await recover(key)).toEqual(failure)
+  expect(restarted.sent).toEqual([])
+  expect(
+    query(
+      "SELECT COUNT(*) AS n FROM ai_finance_audit WHERE event = 'creation_failure'",
+    ),
+  ).toEqual({ n: 1 })
+  vi.setSystemTime(Date.now() + 86_400_000)
+  await vi.advanceTimersByTimeAsync(2500)
+  expect((await status(key)).recovery).toBe('unavailable')
+  expect(
+    query(
+      'SELECT state, candidate_json, candidate_expires_at FROM background_generations',
+    ),
+  ).toEqual({
+    state: 'failed',
+    candidate_json: null,
+    candidate_expires_at: null,
+  })
+  expect(
+    query(
+      "SELECT COUNT(*) AS n FROM ai_finance_audit WHERE event IN ('candidate_expired', 'creation_failure', 'settled')",
+    ),
+  ).toEqual({ n: 3 })
+  expect(restarted.sent).toEqual([])
+})
+
+it('does not expire a candidate while its owner is still processing it', async () => {
+  const { token } = persistDispatch(true)
+  const storage = open()
+  try {
+    storage.background.terminal(
+      token,
+      {
+        outcome: 'completed',
+        terminal: true,
+        model,
+        tier: 'default',
+        latencyMs: 1,
+        usage: tokenUsage,
+        responseId,
+      },
+      undefined,
+      JSON.stringify(workshop),
+    )
+    db((connection) =>
+      connection
+        .prepare('UPDATE background_generations SET candidate_expires_at = ?')
+        .run(Date.now() + 1),
+    )
+    await vi.advanceTimersByTimeAsync(10)
+    storage.background.cleanupExpiredCandidates()
+    expect(storage.background.readCandidate(token)).toEqual(workshop)
+    storage.background.checkpoint(token, workshop)
+    expect(
+      query('SELECT checkpoint_json IS NOT NULL AS present FROM campaign_jobs'),
+    ).toEqual({ present: 1 })
+    expect(
+      query(
+        "SELECT COUNT(*) AS n FROM ai_finance_audit WHERE event = 'candidate_expired'",
+      ),
+    ).toEqual({ n: 0 })
+  } finally {
+    storage.close()
+  }
+})
+
+it('refuses another generation before count or payment with eight retained candidates', async () => {
+  let n = 0
+  const transport = fixture({
+    start: () =>
+      backgroundResponse(model, 'resp_capacity_' + ++n, { invalid: true }),
+  })
+  for (let i = 0; i < 8; i++) {
+    const key = randomUUID()
+    expect((await submit(key)).statusCode).toBe(202)
+    await vi.advanceTimersByTimeAsync(10)
+    expect(await status(key)).toMatchObject({ recovery: 'candidate_review' })
+  }
+  expect((await submit(randomUUID())).json()).toMatchObject({
+    code: 'provider_busy',
+  })
+  expect(transport.posts()).toBe(8)
+  expect(transport.counts()).toBe(8)
+  expect(
+    query(
+      'SELECT COUNT(*) AS n FROM background_generations WHERE candidate_json IS NOT NULL',
+    ),
+  ).toEqual({ n: 8 })
+})
+
+it.each([65536, 65537])(
+  'checks the exact UTF-8 candidate byte boundary (%d) and settles usage',
+  async (size) => {
+    const transport = fixture({
+      start: async () => {
+        const upstream = await backgroundResponse(
+          model,
+          responseId,
+          workshop,
+        ).json()
+        const content = upstream.output[0].content[0]
+        content.text += ' '.repeat(size - Buffer.byteLength(content.text))
+        return Response.json(upstream)
+      },
+    })
+    const key = randomUUID()
+    await submit(key)
+    await vi.advanceTimersByTimeAsync(10)
+    if (size === 65536) {
+      expect(await status(key)).toMatchObject({ status: 'ready' })
+      expect(transport.posts()).toBe(2)
+    } else {
+      expect(await status(key)).toMatchObject({
+        status: 'failed',
+        diagnostic: { reason: 'response_shape' },
+      })
+      expect(transport.posts()).toBe(1)
+    }
+    expect(
+      query(
+        "SELECT actual_nano, billing_state FROM usage_records WHERE operation='generate'",
+      ),
+    ).toEqual({ actual_nano: 1_900_000, billing_state: 'settled' })
+  },
+)
+
+it('resumes a staged legacy candidate after migration without changing its usage or charging generation again', async () => {
+  const { key, token } = persistDispatch(true)
+  const storage = open()
+  try {
+    storage.background.terminal(
+      token,
+      {
+        outcome: 'completed',
+        terminal: true,
+        model,
+        tier: 'default',
+        latencyMs: 1,
+        usage: tokenUsage,
+        responseId,
+      },
+      undefined,
+      JSON.stringify(workshop),
+    )
+  } finally {
+    storage.close()
+  }
+  const legacy = join(directory, 'legacy-candidate.sqlite')
+  await backupDatabase(databasePath, legacy)
+  const dbBefore = openMigratedDatabase(legacy)
+  const audit = dbBefore
+    .prepare('SELECT * FROM ai_finance_audit ORDER BY id')
+    .all()
+  const records = dbBefore
+    .prepare('SELECT * FROM usage_records ORDER BY rowid')
+    .all()
+  try {
+    dbBefore.exec(`
+      ALTER TABLE background_generations DROP COLUMN quality_first;
+      ALTER TABLE background_generations DROP COLUMN auto_deadline_at;
+      ALTER TABLE background_generations DROP COLUMN candidate_expires_at;
+      ALTER TABLE background_generations DROP COLUMN candidate_limit_bytes;
+      DELETE FROM __drizzle_migrations WHERE created_at IN
+        (SELECT created_at FROM __drizzle_migrations ORDER BY created_at DESC LIMIT 2);
+    `)
+  } finally {
+    dbBefore.close()
+  }
+  expect(await migrateDatabase(legacy)).toBeTypeOf('string')
+  const upgraded = openMigratedDatabase(legacy)
+  try {
+    expect(
+      upgraded.prepare('SELECT * FROM ai_finance_audit ORDER BY id').all(),
+    ).toEqual(audit)
+    expect(
+      upgraded.prepare('SELECT * FROM usage_records ORDER BY rowid').all(),
+    ).toEqual(records)
+    expect(
+      upgraded
+        .prepare(
+          'SELECT candidate_json, candidate_expires_at, candidate_limit_bytes FROM background_generations',
+        )
+        .get(),
+    ).toEqual({
+      candidate_json: JSON.stringify(workshop),
+      candidate_expires_at: null,
+      candidate_limit_bytes: 65536,
+    })
+    expect(upgraded.pragma('foreign_key_check')).toEqual([])
+  } finally {
+    upgraded.close()
+  }
+  databasePath = legacy
+  await vi.advanceTimersByTimeAsync(21_000)
+  const transport = fixture()
+  await app!.ready()
+  await vi.advanceTimersByTimeAsync(10)
+  expect(await status(key)).toMatchObject({ status: 'ready' })
+  expect(transport.gets()).toBe(0)
+  expect(transport.posts()).toBe(1)
 })

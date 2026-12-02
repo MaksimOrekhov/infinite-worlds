@@ -22,39 +22,31 @@ export const turnRequestSchema = z.strictObject({
   action: playerActionSchema,
 })
 
-export const visualPresetSchema = z.enum([
-  'neutral',
-  'sci-fi',
-  'psychological-horror',
-])
 export const visualVariants = {
   neutral: ['folio', 'index'],
   'sci-fi': ['survey', 'relay'],
   'psychological-horror': ['threshold', 'echo'],
 } as const
+type VisualPreset = keyof typeof visualVariants
+export const visualPresetSchema = z.enum(
+  Object.keys(visualVariants) as VisualPreset[],
+)
 const visualPassportV1 = z.strictObject({
   schemaVersion: z.literal(1),
   presetId: visualPresetSchema,
 })
-const visualPassportV2 = z
-  .strictObject({
+function visualPassportV2<P extends VisualPreset>(presetId: P) {
+  return z.strictObject({
     schemaVersion: z.literal(2),
-    presetId: visualPresetSchema,
-    variantId: z.enum([
-      'folio',
-      'index',
-      'survey',
-      'relay',
-      'threshold',
-      'echo',
-    ]),
+    presetId: z.literal(presetId),
+    variantId: z.enum(visualVariants[presetId]),
   })
-  .refine(({ presetId, variantId }) =>
-    visualVariants[presetId].some((variant) => variant === variantId),
-  )
-export const visualPassportSchema = z.discriminatedUnion('schemaVersion', [
+}
+export const visualPassportSchema = z.union([
   visualPassportV1,
-  visualPassportV2,
+  visualPassportV2('neutral'),
+  visualPassportV2('sci-fi'),
+  visualPassportV2('psychological-horror'),
 ])
 
 export const sceneCueSchema = z.strictObject({
@@ -376,6 +368,7 @@ export const campaignCreationStatusSchema = z.discriminatedUnion('status', [
         'recover_background',
         'reconcile',
         'edit_reserved',
+        'candidate_review',
         'unavailable',
       ])
       .optional(),

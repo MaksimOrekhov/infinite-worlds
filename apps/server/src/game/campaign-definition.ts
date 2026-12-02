@@ -1,5 +1,8 @@
 import { z } from 'zod'
-import { visualPassportSchema } from '@infinite-worlds/contracts'
+import {
+  visualPassportSchema,
+  visualPresetSchema,
+} from '@infinite-worlds/contracts'
 
 const key = z.string().regex(/^[a-z][a-z0-9-]{0,31}$/u)
 const label = z.string().trim().min(1).max(100)
@@ -275,6 +278,26 @@ export const campaignDefinitionSchema = z.strictObject({
   ...definitionFields,
   mechanics: mechanicsSchema.optional(),
 })
+
+export function normalizeCampaignCandidate(value: unknown): unknown {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value
+  const candidate = value as Record<string, unknown>
+  const passport = candidate.visualPassport
+  if (visualPassportSchema.safeParse(passport).success) return candidate
+
+  const preset = visualPresetSchema.safeParse(
+    passport && typeof passport === 'object' && 'presetId' in passport
+      ? passport.presetId
+      : undefined,
+  )
+  return {
+    ...candidate,
+    visualPassport: {
+      schemaVersion: 1,
+      presetId: preset.success ? preset.data : 'neutral',
+    },
+  }
+}
 
 export type CampaignDefinition = z.infer<typeof campaignDefinitionSchema>
 export type ArgumentKind = (typeof argumentKinds)[number]

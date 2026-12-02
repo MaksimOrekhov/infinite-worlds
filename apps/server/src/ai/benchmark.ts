@@ -184,7 +184,7 @@ export async function runBenchmark(
       requireReadyLedger()
       const profiles = { ...config.profiles, [sample.phase]: profile(sample) }
       const provider = createOpenAiProvider(
-        { ...config, profiles, budget: policy },
+        { ...config, profiles, budget: policy, qualityFirst: false },
         { ...transport, requireKnownCharges: true },
       )
       const key = randomUUID()

@@ -3,13 +3,14 @@ import {
   failedTurn,
   publicSceneSchema,
   visualVariants,
+  visualPassportSchema,
   type ScenarioKey,
   type TurnFailureCode,
   type TurnRequest,
   type TurnStatus,
   type TurnProgress,
 } from '@infinite-worlds/contracts'
-import { type OpenAiConfig } from '../ai/config.ts'
+import { qualityTiming, type OpenAiConfig } from '../ai/config.ts'
 import {
   createOpenAiProvider,
   type AiTransportOptions,
@@ -141,12 +142,12 @@ export function createTurnService(
       const opening = {
         ...seed,
         id,
-        visualPassport: {
-          schemaVersion: 2 as const,
+        visualPassport: visualPassportSchema.parse({
+          schemaVersion: 2,
           presetId,
           variantId:
             variants[Number.parseInt(id.slice(-2), 16) % variants.length],
-        },
+        }),
         scene: {
           title: seed.settings.title,
           blocks: [
@@ -176,13 +177,14 @@ export function createTurnService(
       if (shutdown.signal.aborted) throw new GameError('temporary')
       const storage = getStorage()
       if (config) storage.finance.recover()
-      const deadline =
-        clock() +
-        (config?.deadlineMs ?? settings.deadlineMs ?? 10_000) +
-        (config?.budget.work &&
-        storage.finance.waitingForDirector(config.budget)
-          ? config.callMs
-          : 0)
+      const turnMs = config?.qualityFirst
+        ? qualityTiming.turnMs
+        : (config?.deadlineMs ?? settings.deadlineMs ?? 10_000) +
+          (config?.budget.work &&
+          storage.finance.waitingForDirector(config.budget)
+            ? config.callMs
+            : 0)
+      const deadline = clock() + turnMs
       let funded: FundedTurn | undefined
       const leaseMs = config?.leaseMs ?? settings.leaseMs ?? 15_000
       const initialLease = config
@@ -277,6 +279,7 @@ export function createTurnService(
             world,
             scenario.seed.settings.language,
             previousScene.success ? previousScene.data : undefined,
+            config?.qualityFirst,
           )
           const action = request.action
           let plan
@@ -350,6 +353,7 @@ export function createTurnService(
                 playerAction:
                   action.type === 'freeText' ? action.text : undefined,
               },
+              config?.qualityFirst,
             )
             try {
               const draft = await stopWaiting(

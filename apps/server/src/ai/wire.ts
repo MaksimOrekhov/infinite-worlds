@@ -74,6 +74,8 @@ export type PublicContext = {
   language: string
   location: string | null
   recent: string[]
+  publicLocationDescription?: string
+  publicKnowledge?: string[]
   playerAction?: string
   cast?: { name: string; voice: string; demeanor: string; trust: number }[]
 }
@@ -113,6 +115,7 @@ export type DirectorInput = {
   conflict: string
   cause: string
   publicRecent: string[]
+  publicKnowledge?: string[]
   opportunities: { key: string; label: string }[]
   events?: {
     effect: string
