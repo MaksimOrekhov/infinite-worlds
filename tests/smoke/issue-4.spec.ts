@@ -42,7 +42,7 @@ async function create(
   page: Page,
   title: 'Южный створ' | 'Муниципальный архив',
 ) {
-  await page.goto('/#/new')
+  await page.goto('/#/demos')
   await page.getByRole('radio', { name: title, exact: true }).check()
   await page.getByRole('button', { name: 'Создать кампанию' }).click()
   await expect(page.locator('.adventure')).toHaveAttribute(
@@ -94,6 +94,10 @@ test('creates a world, continues it from the library, and solves Southern Range 
     page.getByRole('heading', { name: 'Новое приключение' }),
   ).toBeVisible()
   await capture(page, '02-create')
+  await page.getByRole('link', { name: 'Демонстрационные кампании' }).click()
+  await expect(
+    page.getByRole('heading', { name: 'Демонстрационные кампании' }),
+  ).toBeVisible()
   await page.getByRole('button', { name: 'Создать кампанию' }).click()
   await expect(page.locator('.adventure')).toHaveAttribute(
     'data-world-version',
@@ -1038,7 +1042,7 @@ test('displays safe AI stages, restores pending progress, and shows local spendi
   await page.route('**/api/**/usage', (route) => route.fulfill({ json: usage }))
   await page.route('**/api/usage', (route) => route.fulfill({ json: usage }))
 
-  await page.goto('/#/new')
+  await page.goto('/#/demos')
   await page.getByRole('radio', { name: 'Южный створ', exact: true }).check()
   await page.getByRole('button', { name: 'Создать кампанию' }).click()
   await expect(page.locator('.adventure')).toHaveAttribute(
@@ -1107,7 +1111,7 @@ test('keeps the original draft editable after OpenAI admission rejects the budge
   page,
 }) => {
   await mockAiSettings(page)
-  await page.goto('/#/new')
+  await page.goto('/#/demos')
   await page.getByRole('radio', { name: 'Южный створ', exact: true }).check()
   await page.getByRole('button', { name: 'Создать кампанию' }).click()
   await expect(page.locator('.adventure')).toHaveAttribute(

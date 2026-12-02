@@ -1,13 +1,12 @@
 <script setup lang="ts">
-import { ArrowDownRight, Archive, Plus, SlidersHorizontal } from '@lucide/vue'
+import { ArrowDownRight, Archive, Plus } from '@lucide/vue'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { type CampaignCard } from '@infinite-worlds/contracts'
 import { campaignApi } from '../api/campaigns'
 import { lastCampaignId } from '../stores/adventure'
-import PresentationSettings from '../components/ui/PresentationSettings.vue'
+import CinematicHeader from '../components/ui/CinematicHeader.vue'
 import WorldAtlas from '../components/WorldAtlas.vue'
-import WorldMark from '../components/WorldMark.vue'
 
 const health = ref('Проверяем соединение с сервером…')
 const connection = new AbortController()
@@ -28,14 +27,21 @@ onMounted(async () => {
         return
       }
     } catch {
-      /* The library can still supply an active campaign. */
+      // The library can still supply an active campaign.
     }
   }
   try {
-    const { campaigns } = await campaignApi.list(0, connection.signal)
-    recentCampaign.value = campaigns.find(({ status }) => status === 'active')
+    let offset: number | null = 0
+    while (offset !== null && !connection.signal.aborted) {
+      const page = await campaignApi.list(offset, connection.signal)
+      recentCampaign.value = page.campaigns.find(
+        ({ status }) => status === 'active',
+      )
+      if (recentCampaign.value) break
+      offset = page.nextOffset
+    }
   } catch {
-    /* Create and library remain available when the server recovers. */
+    // Creating a campaign and opening the library remain available.
   }
 })
 
@@ -51,47 +57,35 @@ onMounted(async () => {
     if (!connection.signal.aborted) health.value = 'Сервер недоступен'
   }
 })
-
 onUnmounted(() => connection.abort())
 </script>
 
 <template>
-  <div class="main-menu">
-    <div class="menu-art">
-      <WorldAtlas />
-    </div>
-    <header class="menu-header">
-      <WorldMark class="menu-mark" />
-      <PresentationSettings>
-        <button
-          type="button"
-          class="menu-settings"
-        >
-          <SlidersHorizontal
-            :size="17"
-            aria-hidden="true"
-          />
-          Настройки
-        </button>
-      </PresentationSettings>
-    </header>
-
-    <main class="menu-main">
+  <div class="main-menu cinematic-surface">
+    <CinematicHeader home />
+    <main class="menu-main cinematic-frame">
+      <div class="menu-art">
+        <WorldAtlas />
+      </div>
       <div class="menu-content">
-        <p class="menu-kicker">
-          <span />
-          Нарративная ролевая игра
-        </p>
-        <h1 aria-label="Infinite Worlds">
+        <p class="cinematic-kicker cinematic-enter">Нарративная ролевая игра</p>
+        <h1
+          class="cinematic-enter"
+          aria-label="Infinite Worlds"
+        >
           <span>Infinite</span>
           <span>Worlds</span>
         </h1>
+        <p class="menu-lede cinematic-enter">
+          Войдите в мир, который меняется с каждым вашим решением.
+        </p>
         <nav
-          class="menu-actions"
+          class="menu-actions cinematic-enter"
           aria-label="Главное меню"
         >
           <RouterLink
-            class="menu-continue"
+            class="cinematic-action menu-continue"
+            data-kind="primary"
             :to="continueRoute"
           >
             <span class="continue-caption">
@@ -105,8 +99,8 @@ onUnmounted(() => connection.abort())
               <small v-if="recentCampaign">{{ recentCampaign.title }}</small>
             </span>
             <ArrowDownRight
-              :size="25"
-              :stroke-width="1.4"
+              :size="22"
+              :stroke-width="1.45"
               aria-hidden="true"
             />
           </RouterLink>
@@ -116,8 +110,7 @@ onUnmounted(() => connection.abort())
             class="menu-entry"
           >
             <Plus
-              :size="19"
-              :stroke-width="1.5"
+              :size="17"
               aria-hidden="true"
             />
             Начать новое приключение
@@ -128,7 +121,6 @@ onUnmounted(() => connection.abort())
           >
             <Archive
               :size="17"
-              :stroke-width="1.5"
               aria-hidden="true"
             />
             Библиотека миров
@@ -136,8 +128,7 @@ onUnmounted(() => connection.abort())
         </nav>
       </div>
     </main>
-
-    <footer class="menu-footer">
+    <footer class="menu-footer cinematic-frame">
       <span
         role="status"
         class="menu-health"
@@ -152,205 +143,174 @@ onUnmounted(() => connection.abort())
 
 <style scoped>
 .main-menu {
-  position: relative;
-  isolation: isolate;
   min-height: 100svh;
   display: grid;
   grid-template-rows: auto 1fr auto;
+  isolation: isolate;
   overflow: clip;
   background:
-    radial-gradient(ellipse at 87% 90%, #30232980, transparent 53%),
-    radial-gradient(ellipse at 70% 22%, #282435, transparent 48%),
-    var(--surface-base);
-  padding-inline: clamp(1.5rem, 5.2vw, 8rem);
-}
-.menu-art {
-  position: absolute;
-  z-index: -1;
-  width: min(74vw, 77rem);
-  right: max(-8vw, -2.5rem);
-  top: 50%;
-  transform: translateY(-50%);
-  pointer-events: none;
-}
-.menu-art svg {
-  width: 100%;
-  height: auto;
-  display: block;
-  opacity: 0.97;
-  mask-image: linear-gradient(90deg, transparent, #000 26%);
-}
-.menu-header,
-.menu-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 1rem;
-  font-size: 0.83rem;
-}
-.menu-header {
-  min-height: 5.75rem;
-  border-bottom: 1px solid #e8c5a327;
-}
-.menu-mark {
-  width: 2.5rem;
-  height: 2.5rem;
-  color: var(--accent);
-}
-.menu-settings {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.65rem;
-  padding: 0.65rem 0.15rem;
-  border: 0;
-  background: transparent;
-  color: var(--text-muted);
-}
-.menu-settings:hover {
-  color: var(--text-primary);
+    radial-gradient(
+      ellipse at 82% 29%,
+      color-mix(in srgb, var(--film-aura) 21%, transparent),
+      transparent 49%
+    ),
+    radial-gradient(
+      ellipse at 18% 83%,
+      color-mix(in srgb, var(--film-trail) 21%, transparent),
+      transparent 56%
+    ),
+    var(--film-base);
 }
 .menu-main {
-  align-self: center;
-  padding-block: clamp(2.6rem, 6vh, 5.25rem);
+  position: relative;
+  min-height: min(46rem, calc(100svh - 8.5rem));
+  display: grid;
+  grid-template-columns: minmax(0, 0.86fr) minmax(0, 1.14fr);
+  align-items: center;
+  gap: 1.2rem;
+  padding-block: 1.6rem;
+}
+.menu-art {
+  position: relative;
+  grid-row: 1;
+  grid-column: 2;
+  width: min(100% + 4rem, 45rem, max(32rem, calc(100svh - 11.6rem)));
+  justify-self: center;
 }
 .menu-content {
-  width: min(100%, 41rem);
-}
-.menu-kicker {
-  display: flex;
-  align-items: center;
-  gap: 0.85rem;
-  margin: 0 0 1.4rem;
-  color: var(--accent);
-  font-size: 0.75rem;
-  font-weight: 500;
-  letter-spacing: 0.22em;
-  text-transform: uppercase;
-}
-.menu-kicker span {
-  width: 1.75rem;
-  height: 1px;
-  background: var(--accent);
+  z-index: 1;
+  grid-row: 1;
+  grid-column: 1;
+  min-width: 0;
+  padding-inline-start: clamp(0rem, 2.4vw, 2.25rem);
 }
 h1 {
-  margin: 0 0 clamp(2.25rem, 7vh, 4.4rem) -0.065em;
-  font-family: var(--font-title);
-  font-weight: 400;
-  font-size: clamp(4.3rem, 10.1vw, 11rem);
-  line-height: 0.78;
-  letter-spacing: -0.077em;
+  margin: 0.7rem 0 1.05rem -0.035em;
+  font: 400 clamp(2.55rem, 10.1vw, 9.5rem)/0.88 var(--font-title);
+  letter-spacing: -0.081em;
 }
 h1 span {
   display: block;
 }
 h1 span + span {
-  margin-top: 0.135em;
-  color: #e7c7a6;
+  margin-top: 0.12em;
+  color: var(--film-accent);
+}
+.menu-lede {
+  max-width: 31ch;
+  margin: 0 0 1.4rem;
+  color: var(--film-muted);
+  font-size: clamp(1.02rem, 1.43vw, 1.22rem);
+  line-height: 1.55;
+}
+[data-motion='on'] .menu-lede {
+  animation-delay: 80ms;
+}
+[data-motion='on'] .menu-actions {
+  animation-delay: 145ms;
 }
 .menu-actions {
   display: grid;
-  width: min(100%, 25.25rem);
+  width: min(100%, 24rem);
 }
 .menu-continue {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 1rem;
-  padding: 0.9rem 1rem 0.9rem 1.15rem;
-  min-height: 4.6rem;
-  background: #d7b78a;
-  color: #241a16;
-  font-size: 1.05rem;
-  font-weight: 600;
-  transition: background var(--duration-ui) var(--ease-ui);
-}
-.menu-continue:hover {
-  background: #ebcb9e;
+  min-height: 3.8rem;
+  padding-inline: 1.1rem;
 }
 .continue-caption {
   display: grid;
-  gap: 0.26rem;
+  gap: 0.25rem;
+  overflow-wrap: anywhere;
 }
 .continue-caption small {
-  color: #4c3b34;
-  font-size: 0.8rem;
+  font-size: 0.83em;
   font-weight: 500;
 }
 .menu-entry {
   display: flex;
   align-items: center;
-  gap: 0.85rem;
-  text-align: left;
-  min-height: 3.2rem;
-  padding: 0.65rem 1.15rem;
-  background: #14131a55;
-  color: var(--text-muted);
-  border: 0;
-  border-bottom: 1px solid #e8c5a338;
-  font-size: 0.95rem;
+  gap: 0.75rem;
+  min-height: 3rem;
+  padding: 0.6rem 0.65rem 0.6rem 1rem;
+  border-bottom: 1px solid var(--film-line);
+  color: var(--film-muted);
+  transition:
+    background var(--duration-ui) var(--film-ease),
+    color var(--duration-ui) var(--film-ease),
+    padding var(--duration-ui) var(--film-ease);
 }
 .menu-entry svg {
-  color: var(--accent);
-}
-.menu-entry {
-  transition:
-    background var(--duration-ui) var(--ease-ui),
-    color var(--duration-ui) var(--ease-ui);
+  color: var(--film-accent);
+  flex: none;
 }
 .menu-entry:hover {
-  background: var(--surface-panel);
-  color: var(--text-primary);
+  padding-inline-start: 1.24rem;
+  background: var(--film-panel);
+  color: var(--film-text);
 }
 .menu-footer {
-  min-height: 4.4rem;
-  border-top: 1px solid #e8c5a327;
-  color: var(--text-muted);
-  flex-wrap: wrap;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-height: 3.8rem;
+  padding-block: 0.6rem;
+  border-top: 1px solid var(--film-line);
+  color: var(--film-muted);
+  font-size: 0.82rem;
 }
 .menu-health {
-  margin-inline-start: auto;
   display: inline-flex;
+  gap: 0.5rem;
   align-items: center;
-  gap: 0.52rem;
 }
 .menu-health span {
   width: 0.43rem;
   height: 0.43rem;
   background: currentColor;
   border-radius: 50%;
+  flex: none;
 }
 .menu-health[data-ready='true'] span {
   color: var(--status-positive);
 }
 [data-contrast='high'] .menu-art {
-  opacity: 0.5;
+  opacity: 0.58;
 }
-[data-contrast='high'] h1 span + span {
-  color: var(--text-primary);
-}
-@media (max-width: 62rem) {
+@media (max-width: 760px) {
+  .menu-main {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.25rem;
+    min-height: 0;
+    padding-block: 0.45rem 1.7rem;
+  }
+  .menu-content {
+    grid-column: 1;
+    grid-row: 2;
+    padding-inline-start: 0;
+  }
   .menu-art {
-    width: 90vw;
-    right: -24vw;
-    opacity: 0.75;
+    grid-column: 1;
+    width: min(85%, 22rem);
+    margin-block: -0.4rem -0.7rem;
+  }
+  h1 {
+    font-size: clamp(2.65rem, 14vw, 5.2rem);
+  }
+  .menu-lede {
+    margin-bottom: 0.95rem;
   }
 }
-@media (max-width: 40rem) {
-  .menu-art {
-    width: 112vw;
-    right: -40vw;
-    top: 41%;
-    opacity: 0.5;
-  }
-  .menu-header {
-    min-height: 4.5rem;
-  }
-  .menu-footer {
-    padding-block: 0.8rem;
-    min-height: 3.3rem;
-  }
+[data-scale='200'] .menu-main {
+  grid-template-columns: minmax(0, 1fr);
 }
-[data-scale='200'] h1 {
-  font-size: clamp(3rem, 10vw, 8rem);
+[data-scale='200'] .menu-art {
+  grid-column: 1;
+  width: min(78%, 34rem);
+  justify-self: end;
+  opacity: 0.3;
+}
+[data-scale='200'] .menu-content {
+  grid-row: 1;
+  padding-inline-start: 0;
 }
 </style>
