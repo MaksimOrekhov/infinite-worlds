@@ -155,7 +155,7 @@ test('creates a world, continues it from the library, and solves Southern Range 
   await turn(page, 'осмотри архив')
   await turn(page, 'проверь архивная запись')
   await expect(
-    page.getByRole('heading', { name: 'Расследование завершено' }),
+    page.getByRole('heading', { name: 'Эпилог', exact: true }),
   ).toBeVisible()
   await capture(page, '16-completed')
   await page.getByRole('button', { name: 'Журнал', exact: true }).click()
@@ -239,7 +239,7 @@ test('completes parallel orders and presents a confirmed transmission in all the
   await turn(page, 'подожди 5')
   await turn(page, 'проверь сводка проверок')
   await expect(
-    page.getByRole('heading', { name: 'Расследование завершено' }),
+    page.getByRole('heading', { name: 'Эпилог', exact: true }),
   ).toBeVisible()
   expect(
     (await world(page)).assignments.every(
@@ -282,7 +282,7 @@ test('completes the municipal archive and reads its document without any turn or
   expect(await world(page, id)).toEqual(before)
   await turn(page, 'проверь копия описи')
   await expect(
-    page.getByRole('heading', { name: 'Расследование завершено' }),
+    page.getByRole('heading', { name: 'Эпилог', exact: true }),
   ).toBeVisible()
   await page.getByRole('button', { name: 'Журнал', exact: true }).click()
   await expect(page.getByText('Версия 0', { exact: true })).toBeVisible()
@@ -453,6 +453,7 @@ test('keeps long public text readable, preserves an unknown block fallback, and 
     'На копиях заметны следы нескольких сверок. Разные пометки относятся к разным дням, и каждую запись можно читать отдельно.',
     'Архив закрывается вечером. Пока зал открыт, посетители могут сравнить бумажный указатель с копией описи.',
   ]
+  const longDialogue = paragraphs.join(' ')
   let unsupported = false
   const choices = Array.from({ length: 12 }, (_, index) => ({
     id: crypto.randomUUID(),
@@ -473,6 +474,7 @@ test('keeps long public text readable, preserves an unknown block fallback, and 
               type: 'description',
               text: paragraphs[index % paragraphs.length],
             })),
+            { type: 'dialogue', speaker: 'Архивариус', text: longDialogue },
             { type: 'future', html: '<b>private</b>' },
           ],
         },
@@ -483,6 +485,25 @@ test('keeps long public text readable, preserves an unknown block fallback, and 
   await expect(
     page.getByRole('button', { name: /Проверить отметки о выдаче дел/ }),
   ).toHaveCount(12)
+  for (const viewport of [
+    { width: 2560, height: 1440 },
+    { width: 1920, height: 1080 },
+  ]) {
+    await page.setViewportSize(viewport)
+    const dialogue = page.locator('figure').filter({ hasText: longDialogue })
+    await expect(
+      dialogue.getByText('Архивариус', { exact: true }),
+    ).toBeVisible()
+    await expect(
+      dialogue.getByText(longDialogue, { exact: true }),
+    ).toBeVisible()
+    expect(
+      await dialogue.evaluate((element) => element.clientWidth),
+    ).toBeLessThan(860)
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+    ).toBe(viewport.width)
+  }
   await page
     .getByRole('textbox', { name: 'Ваше действие' })
     .fill('Сверяю номера на полках.\nПроверяю пометки у последней записи.')
@@ -492,6 +513,9 @@ test('keeps long public text readable, preserves an unknown block fallback, and 
   await expect(
     page.getByRole('heading', { name: 'Кампания доступна для чтения' }),
   ).toBeVisible()
+  await expect(
+    page.getByRole('heading', { name: 'Эпилог', exact: true }),
+  ).toHaveCount(0)
   await expect(
     page.getByText('Этот элемент сцены пока недоступен.'),
   ).toBeVisible()
@@ -1134,4 +1158,204 @@ test('keeps the original draft editable after OpenAI admission rejects the budge
   await expect(draft).toHaveValue('подожди 5')
   await expect(submit).toBeEnabled()
   await captureAi(page, '03-ai-budget-rejected.png')
+})
+
+test('plays public cinematic cues once per committed scene at QHD', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 2560, height: 1440 })
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  const id = await create(page, 'Южный створ')
+  const apiRequests: string[] = []
+  const turnKeys: string[] = []
+  page.on('request', (request) => {
+    const { pathname } = new URL(request.url())
+    if (pathname.startsWith('/api/')) apiRequests.push(pathname)
+    if (
+      request.method() === 'POST' &&
+      pathname === '/api/campaigns/' + id + '/turns'
+    )
+      turnKeys.push(request.postDataJSON().idempotencyKey)
+  })
+  await page.evaluate(() => {
+    let previous = new Set<string>()
+    const played: string[] = []
+    const observer = new MutationObserver(() => {
+      const current = new Set<string>()
+      const adventure = document.querySelector<HTMLElement>('.adventure')!
+      const version = adventure.dataset.worldVersion
+      for (const element of adventure.querySelectorAll<HTMLElement>(
+        '[data-presentation-cue]',
+      ))
+        current.add(version + ':' + element.dataset.presentationCue)
+      if (adventure.querySelector('.effect-transmission'))
+        current.add(version + ':transmission')
+      for (const cue of current) if (!previous.has(cue)) played.push(cue)
+      previous = current
+      document.documentElement.dataset.playedCues = JSON.stringify(played)
+    })
+    observer.observe(document.querySelector('.adventure')!, {
+      attributes: true,
+      attributeFilter: ['class', 'data-world-version', 'data-presentation-cue'],
+      childList: true,
+      subtree: true,
+    })
+  })
+
+  const readCues = async () =>
+    JSON.parse(
+      (await page.locator('html').getAttribute('data-played-cues')) ?? '[]',
+    ) as string[]
+
+  await turn(page, 'перейди лаборатория')
+  await expect.poll(readCues).toContain('1:location')
+  const requestsAfterMove = apiRequests.slice()
+  await expect(page.locator('.scene-story .narrative-blocks')).toHaveAttribute(
+    'data-presentation',
+    'still',
+  )
+  expect(apiRequests).toEqual(requestsAfterMove)
+  await turn(
+    page,
+    'параллельно поручи Сана: проверить буфер и поручи Марк: сверить журнал затем осмотри лаборатория',
+  )
+  await expect.poll(readCues).toContain('2:transmission')
+  await expect(
+    page.getByRole('complementary', { name: 'Входящая передача' }),
+  ).toBeVisible()
+
+  await page.getByRole('button', { name: 'Настройки', exact: true }).click()
+  await page
+    .getByRole('combobox', { name: /Оформление/ })
+    .selectOption('psychological-horror')
+  await page.keyboard.press('Escape')
+  const journal = page.getByRole('button', { name: 'Журнал', exact: true })
+  await journal.focus()
+  await page.keyboard.press('Enter')
+  await expect(
+    page
+      .getByRole('dialog', { name: 'Журнал кампании' })
+      .getByText('Версия 2', { exact: true }),
+  ).toBeVisible()
+  expect(await readCues()).toEqual(
+    expect.arrayContaining(['1:location', '2:transmission']),
+  )
+  expect(
+    (await readCues()).filter((cue) => cue === '2:transmission'),
+  ).toHaveLength(1)
+  await page.keyboard.press('Escape')
+  await expect(journal).toBeFocused()
+  await expect(page.locator('.scene-story .narrative-blocks')).toHaveAttribute(
+    'data-presentation',
+    'still',
+  )
+
+  await turn(page, 'перейди кают-компания')
+  await turn(page, 'перейди мостик')
+  await turn(page, 'поговори Лада о допуск затем если получилось перейди архив')
+  const speech = page.getByText(
+    'Я разрешаю осмотреть архив. Начните с отмеченной записи.',
+  )
+  await expect(speech).toBeVisible()
+  await expect
+    .poll(readCues)
+    .toEqual(expect.arrayContaining(['5:dialogue', '5:location']))
+  await turn(page, 'осмотри архив')
+  await expect.poll(readCues).toContain('6:clue')
+  await turn(page, 'проверь архивная запись')
+  await expect.poll(readCues).toContain('7:completed')
+  await expect(
+    page.getByRole('heading', { name: 'Эпилог', exact: true }),
+  ).toBeFocused()
+  await expect(
+    page
+      .getByRole('region', { name: 'Повествование' })
+      .getByText(/Телеметрия перенесена/),
+  ).toBeVisible()
+  await expect(
+    page.getByRole('link', { name: 'Вернуться в библиотеку' }),
+  ).toBeVisible()
+  await expect(
+    page.getByRole('textbox', { name: 'Ваше действие' }),
+  ).toHaveCount(0)
+  const cues = await readCues()
+  expect(new Set(cues).size).toBe(cues.length)
+  expect(turnKeys).toHaveLength(7)
+  expect(new Set(turnKeys).size).toBe(7)
+
+  await page.reload()
+  await expect(
+    page.getByRole('heading', { name: 'Эпилог', exact: true }),
+  ).toBeVisible()
+  await expect(page.locator('.scene-story .narrative-blocks')).toHaveAttribute(
+    'data-presentation',
+    'still',
+  )
+  await expect(
+    page.locator('[data-presentation-cue], .effect-transmission'),
+  ).toHaveCount(0)
+  expect(turnKeys).toHaveLength(7)
+})
+
+test('pauses atmospheric motion in a hidden tab and keeps confirmed turns still with motion disabled', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1920, height: 1080 })
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  await create(page, 'Южный створ')
+  const scene = page.locator('.scene-story .narrative-blocks')
+  const sweep = page.locator('.telemetry-sweep')
+  await expect(sweep).toHaveCSS('animation-play-state', 'running')
+  const forceHidden = (hidden: boolean) =>
+    page.evaluate((value) => {
+      Object.defineProperty(document, 'hidden', { configurable: true, value })
+      document.dispatchEvent(new Event('visibilitychange'))
+    }, hidden)
+  await forceHidden(true)
+  await expect(sweep).toHaveCSS('animation-play-state', 'paused')
+  await turn(page, 'перейди лаборатория')
+  await expect(scene).toHaveAttribute('data-presentation', 'still')
+  await forceHidden(false)
+  await expect(sweep).toHaveCSS('animation-play-state', 'running')
+  await expect(page.locator('[data-presentation-cue]')).toHaveCount(0)
+
+  async function changeSetting(callback: () => Promise<unknown>) {
+    await page.getByRole('button', { name: 'Настройки', exact: true }).click()
+    await callback()
+    await page.keyboard.press('Escape')
+  }
+  await changeSetting(() =>
+    page
+      .getByRole('combobox', { name: /Скорость раскрытия/ })
+      .selectOption('instant'),
+  )
+  await turn(page, 'перейди кают-компания')
+  await expect(scene).toHaveAttribute('data-presentation', 'still')
+  await expect(sweep).toHaveCSS('animation-name', 'none')
+  await changeSetting(async () => {
+    await page
+      .getByRole('combobox', { name: /Скорость раскрытия/ })
+      .selectOption('cinematic')
+    await page.getByRole('switch', { name: 'Визуальные эффекты' }).click()
+  })
+  await turn(page, 'перейди мостик')
+  await expect(scene).toHaveAttribute('data-presentation', 'still')
+  await expect(sweep).toHaveCSS('animation-name', 'none')
+  await changeSetting(() =>
+    page.getByRole('switch', { name: 'Визуальные эффекты' }).click(),
+  )
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await expect(sweep).toHaveCSS('animation-name', 'none')
+  await turn(page, 'поговори Лада о допуск затем если получилось перейди архив')
+  await expect(scene).toHaveAttribute('data-presentation', 'still')
+  await expect(
+    page.getByText('Я разрешаю осмотреть архив. Начните с отмеченной записи.'),
+  ).toBeVisible()
+  await expect(page.locator('[data-presentation-cue]')).toHaveCount(0)
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  await expect(sweep).toHaveCSS('animation-play-state', 'running')
+  await expect(scene).toHaveAttribute('data-presentation', 'still')
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    1920,
+  )
 })

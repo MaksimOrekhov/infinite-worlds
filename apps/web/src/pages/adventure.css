@@ -425,3 +425,306 @@
 [data-scale='200'] .submit-action {
   min-width: 0;
 }
+
+/* The live scene leaves room for edge artwork while keeping prose on a fixed measure. */
+.adventure[data-campaign-status] {
+  --scene-edge: color-mix(in srgb, var(--accent) 32%, var(--border));
+  --scene-paper: color-mix(in srgb, var(--surface-panel) 92%, transparent);
+  --scene-glow: color-mix(in srgb, var(--accent) 28%, transparent);
+  --scene-body-size: clamp(1.17rem, 0.94rem + 0.33vw, 1.48rem);
+  --scene-paragraph-gap: clamp(1.15rem, 2vh, 1.8rem);
+}
+.adventure[data-campaign-status] :is(.adventure-header, .adventure-layout) {
+  max-width: 141rem;
+}
+.adventure[data-campaign-status] .adventure-current {
+  max-width: 51rem;
+}
+@media (min-width: 75.01rem) {
+  .adventure[data-campaign-status] .adventure-layout {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 51rem) minmax(0, 1fr);
+    gap: clamp(2.4rem, 5vw, 8rem);
+    padding-block-start: clamp(3rem, 8vh, 7rem);
+  }
+  .adventure[data-campaign-status] :is(.adventure-nav, .adventure-context) {
+    max-width: 18rem;
+    width: 100%;
+  }
+  .adventure[data-campaign-status] .adventure-nav {
+    justify-self: start;
+  }
+  .adventure[data-campaign-status] .adventure-context {
+    justify-self: end;
+  }
+}
+[data-scale='200'] .adventure[data-campaign-status] .adventure-layout {
+  grid-template-columns: minmax(0, 43rem);
+}
+.adventure[data-campaign-status] .scene-header {
+  margin-bottom: clamp(1.75rem, 3.65vh, 3.35rem);
+}
+.adventure[data-campaign-status] .scene-header h1 {
+  font-size: clamp(2.85rem, 4.65vw, 7rem);
+  line-height: 1;
+}
+.adventure[data-campaign-status] .scene-context {
+  margin-bottom: 0.9rem;
+}
+.adventure[data-campaign-status] .scene-header::after {
+  width: 100%;
+  height: 1px;
+  border: 0;
+  background: linear-gradient(
+    90deg,
+    var(--accent),
+    var(--scene-edge) 23%,
+    transparent 92%
+  );
+  margin-block-start: 1.2rem;
+  transform-origin: left center;
+}
+[data-theme='sci-fi'] .adventure[data-campaign-status] .scene-header::after {
+  height: 4px;
+  background:
+    linear-gradient(
+        90deg,
+        var(--accent) 0 7%,
+        transparent 7% 7.6%,
+        var(--scene-edge) 7.6% 34%,
+        transparent 80%
+      )
+      left bottom / 100% 1px no-repeat,
+    linear-gradient(90deg, var(--accent) 0 7%, transparent 7%);
+}
+[data-theme='psychological-horror']
+  .adventure[data-campaign-status]
+  .scene-header::after {
+  width: 54%;
+  height: 2px;
+  background: linear-gradient(90deg, var(--accent), #9d715b 25%, transparent);
+  clip-path: polygon(
+    0 13%,
+    35% 18%,
+    49% 80%,
+    75% 33%,
+    100% 57%,
+    100% 100%,
+    0 100%
+  );
+}
+.adventure[data-campaign-status] .rail-links {
+  padding-block-start: 1rem;
+  border-block-start: 1px solid var(--scene-edge);
+}
+.adventure[data-campaign-status] :deep(.rail-button) {
+  min-height: 2.85rem;
+  padding-inline: 0.7rem 0.85rem;
+  font-size: 0.96rem;
+}
+.adventure[data-campaign-status] .assignment-context,
+.known-context {
+  padding: 1rem 1rem 0.85rem;
+  border: 1px solid var(--scene-edge);
+  border-inline-end-color: transparent;
+  background: linear-gradient(95deg, var(--scene-paper), transparent);
+}
+[data-theme='sci-fi']
+  .adventure[data-campaign-status]
+  :is(.assignment-context, .known-context) {
+  border-inline-end-color: var(--scene-edge);
+  border-top: 3px double var(--scene-edge);
+}
+[data-theme='psychological-horror']
+  .adventure[data-campaign-status]
+  .assignment-context {
+  border-block-end: 0;
+  border-inline-start-color: transparent;
+}
+.known-context {
+  margin-block-start: 0.75rem;
+  overflow-wrap: anywhere;
+}
+.known-context h2 {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  margin: 0;
+  font-weight: 500;
+}
+.known-context h2 svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.known-context ul {
+  margin: 0.4rem 0 0;
+  padding: 0 0 0 1.65rem;
+  list-style: none;
+  color: var(--text-muted);
+  font-size: 0.91rem;
+  line-height: 1.62;
+}
+.known-context ul + h2 {
+  margin-top: 0.9rem;
+}
+.known-context [aria-current] {
+  color: var(--text-primary);
+}
+.adventure[data-campaign-status] .scene-actions {
+  margin-top: clamp(1.7rem, 4.2vh, 3.5rem);
+}
+.adventure[data-campaign-status] .scene-actions h2 {
+  margin-block-end: 0.7rem;
+  color: var(--text-muted);
+}
+.adventure[data-campaign-status] .choice-list {
+  gap: 0.5rem;
+}
+.adventure[data-campaign-status] .choice {
+  flex: 1 1 14rem;
+  min-height: 3.15rem;
+  gap: 0.7rem;
+  padding: 0.55rem 0.9rem;
+  border: 1px solid var(--scene-edge);
+  border-inline-start: 2px solid var(--scene-edge);
+  border-radius: 0;
+  background: linear-gradient(95deg, var(--scene-paper), var(--surface-inset));
+  font-size: 0.98rem;
+}
+.adventure[data-campaign-status]
+  .choice:not(:disabled):is(:hover, :focus-visible) {
+  border-inline-start-color: var(--accent);
+  background: var(--surface-panel);
+}
+.adventure[data-campaign-status] .choice:disabled {
+  color: var(--text-muted);
+}
+[data-theme='psychological-horror'] .adventure[data-campaign-status] .choice {
+  border-inline-end-color: transparent;
+  background: linear-gradient(98deg, var(--scene-paper), transparent);
+}
+[data-motion='on'] .adventure[data-campaign-status] .choice svg {
+  transition: transform var(--duration-ui) var(--ease-ui);
+}
+[data-motion='on']
+  .adventure[data-campaign-status]
+  .choice:not(:disabled):hover
+  svg {
+  transform: translateX(3px);
+}
+.adventure[data-campaign-status] .action-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.35rem 1rem;
+  border: 1px solid var(--scene-edge);
+  background: var(--scene-paper);
+  padding: 0.95rem 1.05rem;
+  margin-top: 0.85rem;
+  align-items: end;
+}
+.adventure[data-campaign-status] .action-form:focus-within {
+  border-color: var(--accent);
+}
+.adventure[data-campaign-status] .action-form[data-pending] {
+  border-inline-start: 2px solid var(--accent);
+}
+.action-label {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--accent);
+}
+.adventure[data-campaign-status] .action-form textarea {
+  border-bottom: 1px solid var(--scene-edge);
+  padding: 0.45rem 0.2rem;
+  font-size: 1rem;
+}
+.adventure[data-campaign-status] .submit-action {
+  min-height: 2.7rem;
+}
+@media (max-width: 39rem) {
+  .adventure[data-campaign-status] .action-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .adventure[data-campaign-status] .submit-action {
+    justify-self: end;
+  }
+}
+[data-scale='200'] .adventure[data-campaign-status] .action-form {
+  grid-template-columns: minmax(0, 1fr);
+}
+[data-scale='200'] .adventure[data-campaign-status] .submit-action {
+  justify-self: end;
+}
+.epilogue-header {
+  text-align: center;
+  margin: 0 auto clamp(1.8rem, 4vh, 3.6rem);
+}
+.epilogue-header h1 {
+  font: 400 clamp(3.2rem, 5.75vw, 8rem)/1.07 var(--font-title);
+  letter-spacing: -0.035em;
+  margin: 0;
+}
+.epilogue-header p {
+  margin: 0.65rem 0 0;
+  color: var(--text-muted);
+}
+.epilogue-mark {
+  display: flex;
+  align-items: center;
+  gap: 1.25rem;
+  max-width: 26rem;
+  margin: 0 auto 1rem;
+  color: var(--accent);
+}
+.epilogue-mark::before,
+.epilogue-mark::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--accent));
+}
+.epilogue-mark::after {
+  transform: scaleX(-1);
+}
+.epilogue-mark svg {
+  width: clamp(2.4rem, 3.6vw, 5rem);
+  flex: none;
+}
+[data-campaign-status='completed'] .scene-story {
+  padding: clamp(1rem, 3vw, 2.5rem) 0;
+  border-block: 1px solid var(--scene-edge);
+}
+.epilogue-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.75rem;
+  margin-block: 1.65rem 2.45rem;
+}
+[data-motion='on'] .scene-header[data-presentation-cue='location']::after {
+  animation: scene-line var(--scene-cue-duration) ease-out both;
+}
+[data-motion='on'] .epilogue-header[data-presentation-cue='completed'] svg {
+  animation: epilogue-mark var(--scene-cue-duration) ease-out both;
+}
+@keyframes scene-line {
+  from {
+    transform: scaleX(0.18);
+    opacity: 0.45;
+  }
+  to {
+    transform: scaleX(1);
+    opacity: 1;
+  }
+}
+@keyframes epilogue-mark {
+  from {
+    transform: rotate(-12deg) scale(0.84);
+    opacity: 0.7;
+  }
+  to {
+    transform: rotate(0) scale(1);
+    opacity: 1;
+  }
+}

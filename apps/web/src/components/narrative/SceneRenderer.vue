@@ -3,7 +3,7 @@ import { publicSceneSchema } from '@infinite-worlds/contracts'
 import { Diamond, MapPin } from '@lucide/vue'
 import { LazyMotion, domAnimation, m } from 'motion-v'
 import { computed } from 'vue'
-import { visualEffects } from '../../presentation/effects'
+import { visualEffects, type PresentationCue } from '../../presentation/effects'
 
 const props = defineProps<{
   blocks: readonly unknown[]
@@ -12,6 +12,7 @@ const props = defineProps<{
   duration: number
   interval: number
   shift: number
+  cues?: ReadonlySet<PresentationCue>
 }>()
 const knownTypes = new Set(['description', 'dialogue', 'clue', 'location'])
 const blocks = computed(() =>
@@ -41,7 +42,7 @@ const blocks = computed(() =>
         v-for="(block, index) in blocks"
         :key="sequence + ':' + index"
         :class="playing && index === 0 && visualEffects['fade-in']"
-        :initial="playing ? { opacity: 0.72, y: shift } : false"
+        :initial="playing ? { opacity: 0.88, y: shift } : false"
         :animate="{ opacity: 1, y: 0 }"
         :transition="
           playing
@@ -58,6 +59,10 @@ const blocks = computed(() =>
         <figure
           v-else-if="block.type === 'dialogue'"
           class="narrative-dialogue"
+          :data-presentation-cue="
+            cues?.has('dialogue') ? 'dialogue' : undefined
+          "
+          :style="{ '--cue-delay': Math.min(index, 3) * interval + 's' }"
         >
           <figcaption class="meta">{{ block.speaker }}</figcaption>
           <blockquote>
@@ -68,6 +73,8 @@ const blocks = computed(() =>
           v-else-if="block.type === 'clue'"
           class="narrative-clue"
           aria-label="Улика"
+          :data-presentation-cue="cues?.has('clue') ? 'clue' : undefined"
+          :style="{ '--cue-delay': Math.min(index, 3) * interval + 's' }"
         >
           <Diamond
             :size="16"
@@ -182,5 +189,100 @@ const blocks = computed(() =>
 }
 [data-theme='neutral'] .narrative-dialogue {
   --dialogue-rule: 1px solid var(--border);
+}
+
+.scene-story .narrative-blocks {
+  font-size: var(--scene-body-size, 1.25rem);
+  gap: var(--scene-paragraph-gap, 1.45rem);
+  line-height: 1.67;
+}
+.scene-story .narrative-dialogue {
+  position: relative;
+  padding: 0.5rem 1rem 0.55rem 1.45rem;
+  border: 0;
+  background: linear-gradient(90deg, var(--scene-paper), transparent);
+}
+.scene-story .narrative-dialogue::before,
+.scene-story .narrative-dialogue::after {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 1px;
+  background: var(--scene-edge);
+  pointer-events: none;
+}
+.scene-story .narrative-dialogue::after {
+  inset-block-end: auto;
+  width: 0.36rem;
+  height: 0.36rem;
+  background: var(--accent);
+  transform: translate(-40%, 0.82rem) rotate(45deg);
+}
+.scene-story .narrative-dialogue .meta {
+  margin-bottom: 0.4rem;
+}
+.scene-story .narrative-clue {
+  position: relative;
+  isolation: isolate;
+  overflow: clip;
+  padding: 0.82rem 1.1rem;
+  border: 1px solid var(--scene-edge);
+  background: var(--scene-paper);
+  line-height: 1.55;
+}
+.scene-story .narrative-clue::after {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  pointer-events: none;
+  inset: 0;
+  opacity: 0;
+  background: linear-gradient(
+    110deg,
+    transparent 20%,
+    var(--scene-glow) 50%,
+    transparent 80%
+  );
+}
+[data-theme='sci-fi'] .scene-story .narrative-dialogue::after {
+  transform: translate(-40%, 0.82rem);
+}
+[data-theme='psychological-horror'] .scene-story .narrative-clue {
+  border-inline-end-color: transparent;
+  background: linear-gradient(95deg, var(--scene-paper), transparent);
+}
+[data-motion='on'] [data-presentation-cue='dialogue']::before {
+  transform-origin: top;
+  animation: dialogue-rule var(--scene-cue-duration) ease-out var(--cue-delay)
+    both;
+}
+[data-motion='on'] [data-presentation-cue='clue']::after {
+  animation: clue-light var(--scene-cue-duration) ease-out var(--cue-delay) both;
+}
+@keyframes dialogue-rule {
+  from {
+    transform: scaleY(0.18);
+    background: var(--accent);
+  }
+  to {
+    transform: scaleY(1);
+    background: var(--scene-edge);
+  }
+}
+@keyframes clue-light {
+  from {
+    transform: translateX(-58%);
+    opacity: 0.6;
+  }
+  to {
+    transform: translateX(58%);
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .scene-story :is(.narrative-dialogue, .narrative-clue)::before,
+  .scene-story :is(.narrative-dialogue, .narrative-clue)::after {
+    animation: none;
+  }
 }
 </style>
