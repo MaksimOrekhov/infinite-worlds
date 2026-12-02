@@ -133,6 +133,7 @@ async function run(requested: string | undefined, maximum: string | undefined) {
     )
     const narrationTotals = {
       scenes: 0,
+      invalidScenes: 0,
       accepted: 0,
       rejected: 0,
       replaced: 0,
@@ -218,6 +219,7 @@ async function run(requested: string | undefined, maximum: string | undefined) {
               narrationTotals[key] += result.stats[key]
           }
         } catch (error) {
+          if (sample.phase === 'narrate') narrationTotals.invalidScenes++
           evaluation = {
             valid: false,
             error:
@@ -241,6 +243,7 @@ async function run(requested: string | undefined, maximum: string | undefined) {
             model: sample.model,
             phase: sample.phase,
             expected: sample.expected,
+            proposal,
             rawOutput,
             evaluation,
             metrics,
@@ -267,6 +270,12 @@ async function run(requested: string | undefined, maximum: string | undefined) {
     console.log(
       JSON.stringify({
         kind: 'totals',
+        narration: {
+          ...narrationTotals,
+          fallbackRate: narrationTotals.required
+            ? narrationTotals.fallback / narrationTotals.required
+            : 0,
+        },
         ...storage.finance.usage(undefined, config.budget),
       }),
     )
