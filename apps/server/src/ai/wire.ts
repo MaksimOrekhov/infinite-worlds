@@ -133,18 +133,10 @@ export function requestDigest(request: ResponsesRequest) {
   return createHash('sha256').update(JSON.stringify(request)).digest('hex')
 }
 
-// Use the identical prompt fields for the official count endpoint. This adapter
-// is only exposed with an injected, pre-approved transport, never called by play.
 export function tokenCountRequest(request: ResponsesRequest) {
-  const {
-    model,
-    input,
-    text,
-    reasoning,
-    tools,
-    truncation,
-    prompt_cache_options,
-  } = request
+  const { model, input, text, reasoning, tools, truncation } = request
+  // The SDK accepts the input's content-level cache breakpoint. The
+  // generation-only cache settings are outside the input-count contract.
   return {
     model,
     input,
@@ -152,6 +144,5 @@ export function tokenCountRequest(request: ResponsesRequest) {
     reasoning,
     tools,
     truncation,
-    prompt_cache_options,
-  }
+  } satisfies OpenAI.Responses.InputTokenCountParams
 }

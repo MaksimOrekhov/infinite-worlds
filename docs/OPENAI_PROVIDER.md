@@ -56,58 +56,22 @@ IW_OPENAI_CONCURRENCY=1
 
 ### Benchmark после разрешения
 
-Файл аттестаций нужен для проверки бюджета всей серии до первой генерации. Игровой динамический режим его не заменяет. Подготовьте манифест локально, без ключа и сети.
+Файл аттестаций нужен для проверки бюджета всей серии до первой генерации. Игровой динамический режим его не заменяет. Подготовьте манифест локально, без ключа и сети. Прямой вызов Node после сборки контрактов оставляет в файле только JSON.
 
 ```sh
 umask 077
 mkdir -p .local
-IW_NARRATIVE_PROVIDER=mock pnpm ai:benchmark --emit-count-inputs > .local/openai-benchmark-inputs.json
+node apps/server/src/ai/benchmark.ts --emit-count-inputs > .local/openai-benchmark-inputs.json
 ```
 
-После разрешения на подсчёт выполните следующую команду. Она отправляет ровно один запрос подсчёта для каждого уникального входа из манифеста, до 32 обращений, сверяет границу 4096 и сохраняет число токенов по SHA-256 запроса. Она останавливается при ошибке, не повторяет запрос и создаёт файл аттестаций только после полного подсчёта. Вывод в отдельном локальном журнале сохраняет время, хеш, модель, статус и идентификатор обращения, если OpenAI его возвращает.
+После разрешения на подсчёт выполните следующую команду. Скрипт сверяет манифест с текущей серией до первого обращения, отправляет по одному запросу на уникальный вход, проверяет границу 4096 токенов и сохраняет файл аттестаций только после полного подсчёта. При ошибке он останавливается без повтора. Дата, хеш, модель, HTTP-статус и идентификатор обращения сохраняются локально. При HTTP-ошибке из ответа берутся безопасные значения типа, кода и пути параметра, а сообщение ограничено известными диагностическими фразами. Сырые ответы, промпты, ключи и заголовки авторизации в журнал не записываются.
 
 ```sh
-node --env-file=.local/openai-pilot.env --input-type=module - <<'JS' >> .local/openai-benchmark-counts.jsonl
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
-
-const destination = '.local/openai-verified-counts.json'
-const apiKey = process.env.OPENAI_API_KEY
-const manifest = JSON.parse(readFileSync('.local/openai-benchmark-inputs.json', 'utf8'))
-if (existsSync(destination) || !apiKey || !manifest.dryRun ||
-    manifest.generations !== 32 || manifest.cases.length !== 32 ||
-    manifest.tariff !== 'openai-standard-2026-12-02' ||
-    manifest.cases.some(({ digest, model, countInput }) =>
-      !/^[0-9a-f]{64}$/.test(digest) || countInput?.model !== model)) {
-  throw new Error('Проверьте ключ, dry-run и путь для нового файла аттестаций')
-}
-
-const counts = {}
-for (const { digest, model, countInput } of manifest.cases) {
-  if (Object.hasOwn(counts, digest)) continue
-  const stamp = { at: new Date().toISOString(), digest, model }
-  console.log(JSON.stringify({ ...stamp, event: 'count_requested' }))
-  const response = await fetch('https://api.openai.com/v1/responses/input_tokens', {
-    method: 'POST',
-    headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
-    body: JSON.stringify(countInput),
-    redirect: 'error',
-    signal: AbortSignal.timeout(10_000),
-  })
-  console.log(JSON.stringify({ ...stamp, event: 'count_response',
-    status: response.status, requestId: response.headers.get('x-request-id') }))
-  if (!response.ok) throw new Error('Подсчёт отклонён: HTTP ' + response.status)
-  const { input_tokens } = await response.json()
-  if (!Number.isSafeInteger(input_tokens) || input_tokens < 1 || input_tokens > 4096) {
-    throw new Error('Вход не подтверждён в пределах 4096 токенов: ' + digest)
-  }
-  counts[digest] = input_tokens
-  console.log(JSON.stringify({ ...stamp, event: 'count_verified', input_tokens }))
-}
-writeFileSync(destination, JSON.stringify({
-  source: 'responses.input_tokens', tariff: manifest.tariff, counts,
-}), { flag: 'wx', mode: 0o600 })
-JS
+node --env-file=.local/openai-pilot.env apps/server/src/ai/benchmark-count.ts \
+  >> .local/openai-benchmark-counts.jsonl
 ```
+
+Подсчёт сохраняет модель, инструкции, сообщения, JSON Schema и вложенный `prompt_cache_breakpoint`. Верхнеуровневый `prompt_cache_options` относится к генерации и исключён из тела подсчёта. Хеш аттестации по-прежнему связан с полным генерационным запросом. Пересоберите манифест, созданный до исправления #14. [Контракт подсчёта](https://developers.openai.com/api/reference/resources/responses/subresources/input_tokens/methods/count) · [Контракт генерации](https://developers.openai.com/api/reference/resources/responses/methods/create)
 
 Задайте в `.local/openai-benchmark.env` отдельные лимиты в nanoUSD. Бюджет $0,46 покрывает сухую верхнюю оценку $0,458752 на новом журнале. Если журнал уже использовался, предварительная проверка учтёт ранее занятый бюджет. Сохраните журнал и остановитесь, если проверка отклонит серию.
 
@@ -119,7 +83,7 @@ IW_OPENAI_APPLICATION_NANOUSD=460000000
 IW_OPENAI_VERIFIED_COUNTS_FILE=.local/openai-verified-counts.json
 ```
 
-Только после разрешения на генерации запустите серию. Benchmark самостоятельно мигрирует свой файл SQLite. При прерывании сохраните отчёт и журнал для сверки перед любым повторным запуском.
+Только после разрешения на генерации запустите серию. Benchmark мигрирует отдельный файл SQLite и сверяет журнал до начала, перед каждым новым резервированием и после финализации каждого образца. Неизвестная или неоценённая операция останавливает серию даже при нулевой сумме резерва. Конфликт отчёта, неожиданная модель, блокировка и активная операция тоже останавливают серию. При прерывании сохраните частичный JSONL и журнал для сверки. Неопределённые резервы остаются в SQLite.
 
 ```sh
 IW_BENCHMARK_APPROVED=1 node --env-file=.local/openai-pilot.env --env-file=.local/openai-benchmark.env \
