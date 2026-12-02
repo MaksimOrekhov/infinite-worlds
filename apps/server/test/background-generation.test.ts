@@ -13,6 +13,7 @@ import {
 import { usageSchema } from '../src/ai/pricing.ts'
 import { openCampaignStorage } from '../src/storage/campaign-storage.ts'
 import {
+  backupDatabase,
   migrateDatabase,
   openMigratedDatabase,
 } from '../src/storage/database.ts'
@@ -20,6 +21,7 @@ import {
   backgroundResponse,
   creatorEnvironment,
   offlineCampaignTransport,
+  ResponseSse,
   sampleBrief,
 } from './creation-transport.ts'
 import { workshop } from './generated-fixture.ts'
@@ -96,6 +98,7 @@ afterEach(async () => {
 
 function fixture(
   options: {
+    count?: (phase: string) => Response | undefined
     start?: () => Response | Promise<Response>
     retrieve?: (n: number) => Response | Promise<Response>
     opening?: () => Response | Promise<Response>
@@ -105,12 +108,13 @@ function fixture(
   let gets = 0
   const foreground = offlineCampaignTransport({
     async intercept(phase, count, body) {
-      if (!count && phase === generate)
+      if (count) return options.count?.(phase)
+      if (phase === generate)
         return (
           options.start?.() ??
           backgroundResponse(body.model, responseId, undefined, 'queued', null)
         )
-      if (!count && phase === 'iw_opening_v1') return options.opening?.()
+      if (phase === 'iw_opening_v1') return options.opening?.()
     },
   })
   const fetch: typeof globalThis.fetch = async (url, init) => {
@@ -253,7 +257,12 @@ it('recovers an existing response after a transport loss and a restart without a
   })
   await app!.close()
   const second = fixture({
-    retrieve: () => backgroundResponse(model, responseId, workshop),
+    retrieve: () =>
+      backgroundResponse(model, responseId, workshop, 'completed', {
+        ...tokenUsage,
+        input_tokens: 361,
+        total_tokens: 481,
+      }),
   })
   await app!.ready()
   await vi.advanceTimersByTimeAsync(6000)
@@ -262,6 +271,18 @@ it('recovers an existing response after a transport loss and a restart without a
   expect(second.posts()).toBe(1) // Opening only.
   expect(second.counts()).toBe(1)
   expect(second.gets()).toBe(1)
+  expect(
+    query(
+      "SELECT detail FROM ai_finance_audit WHERE event = 'input_count_delta'",
+    ),
+  ).toEqual({
+    detail: JSON.stringify({
+      verifiedInputCount: 350,
+      fundedInputCeiling: 8192,
+      actualInputTokens: 361,
+      delta: 11,
+    }),
+  })
 })
 
 it('preserves unknown exposure when the process loses the ID before committing it', async () => {
@@ -384,7 +405,7 @@ it('never sends a second opening when the paid opening is lost before publicatio
     )
     storage.background.checkpoint(token, workshop)
     const { work } = storage.background.get(token)
-    const operationId = storage.finance.dispatch(
+    const { operationId } = storage.finance.dispatch(
       work,
       'opening',
       'opening-digest',
@@ -469,6 +490,12 @@ it.each(['failed', 'incomplete', 'cancelled'])(
     expect(await status(key)).toMatchObject({
       status: 'failed',
       recovery: 'unavailable',
+      diagnostic: {
+        reason:
+          terminal === 'incomplete'
+            ? 'response_incomplete'
+            : 'provider_terminal',
+      },
     })
     expect(
       query(
@@ -502,7 +529,16 @@ it.each(['response ID', 'model', 'tier'])(
     const key = randomUUID()
     await submit(key)
     await vi.advanceTimersByTimeAsync(3000)
-    expect(await status(key)).toMatchObject({ status: 'failed' })
+    const reason =
+      field === 'response ID'
+        ? 'response_identity'
+        : field === 'model'
+          ? 'model_mismatch'
+          : 'tier_mismatch'
+    expect(await status(key)).toMatchObject({
+      status: 'failed',
+      diagnostic: { reason },
+    })
     expect((await submit(randomUUID())).json()).toMatchObject({
       code: 'budget_exceeded',
     })
@@ -1040,3 +1076,394 @@ it.each([
     expect(transport.posts()).toBe(1)
   },
 )
+
+it('settles the real 5082 → 5153 background usage at 57030000 and opens the validated world', async () => {
+  const reported = usageSchema.parse({
+    input_tokens: 5153,
+    output_tokens: 4427,
+    total_tokens: 9580,
+    input_tokens_details: {
+      cached_tokens: 0,
+      cache_write_tokens: 4908,
+      cache_write_tokens_details: { ttl_30m_tokens: 4908, ttl_12h_tokens: 0 },
+    },
+    output_tokens_details: { reasoning_tokens: 663 },
+  })
+  const transport = fixture({
+    count: (phase) =>
+      Response.json({ input_tokens: phase === generate ? 5082 : 350 }),
+    retrieve: () =>
+      backgroundResponse(model, responseId, workshop, 'completed', reported),
+    opening: () => {
+      expect(
+        query(
+          "SELECT actual_nano, billing_state, slot_held FROM usage_records WHERE operation = 'generate'",
+        ),
+      ).toEqual({
+        actual_nano: 57_030_000,
+        billing_state: 'settled',
+        slot_held: 0,
+      })
+      expect(
+        query(
+          'SELECT checkpoint_json IS NOT NULL AS has_checkpoint FROM campaign_jobs',
+        ),
+      ).toEqual({ has_checkpoint: 1 })
+      expect(
+        query(
+          "SELECT input_upper, reserved_nano FROM usage_records WHERE operation = 'opening'",
+        ),
+      ).toEqual({ input_upper: 4096, reserved_nano: 30_720_000 })
+      return ResponseSse(
+        model,
+        { lines: [] },
+        { ...tokenUsage, input_tokens: 371, total_tokens: 491 },
+      )
+    },
+  })
+  const key = randomUUID()
+  await submit(key)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(
+    query(
+      "SELECT input_upper, reserved_nano, billing_state FROM usage_records WHERE operation = 'generate'",
+    ),
+  ).toEqual({
+    input_upper: 8192,
+    reserved_nano: 102_400_000,
+    billing_state: 'dispatching',
+  })
+  expect((await app!.inject('/api/usage')).json()).toMatchObject({
+    reservedNano: '133120000',
+  })
+  await vi.advanceTimersByTimeAsync(3000)
+  expect(await status(key)).toMatchObject({ status: 'ready' })
+  expect(transport.posts()).toBe(2)
+  expect(transport.gets()).toBe(1)
+  expect(
+    db((connection) =>
+      connection
+        .prepare<[], { operation: string; detail: string }>(
+          `
+      SELECT u.operation, a.detail FROM ai_finance_audit a JOIN usage_records u USING (campaign_id, operation_id)
+      WHERE a.event = 'input_count_delta' ORDER BY a.id
+    `,
+        )
+        .all()
+        .map(({ operation, detail }: { operation: string; detail: string }) => [
+          operation,
+          JSON.parse(detail),
+        ]),
+    ),
+  ).toEqual([
+    [
+      'generate',
+      {
+        verifiedInputCount: 5082,
+        fundedInputCeiling: 8192,
+        actualInputTokens: 5153,
+        delta: 71,
+      },
+    ],
+    [
+      'opening',
+      {
+        verifiedInputCount: 350,
+        fundedInputCeiling: 4096,
+        actualInputTokens: 371,
+        delta: 21,
+      },
+    ],
+  ])
+  expect((await app!.inject('/api/usage')).json()).toMatchObject({
+    blocked: null,
+    reservedNano: '0',
+  })
+})
+
+it.each([8193, null, 0, 'not-a-token-count'])(
+  'refuses to dispatch the generator for a verified count of %s',
+  async (count) => {
+    const transport = fixture({
+      count: () => Response.json({ input_tokens: count }),
+    })
+    const key = randomUUID()
+    await submit(key)
+    await vi.advanceTimersByTimeAsync(10)
+    expect(await status(key)).toMatchObject({ status: 'failed' })
+    expect(transport.posts()).toBe(0)
+    expect(transport.counts()).toBe(1)
+    expect(
+      query(
+        "SELECT sent_at, billing_state FROM usage_records WHERE operation = 'generate'",
+      ),
+    ).toEqual({ sent_at: null, billing_state: 'not_charged' })
+  },
+)
+
+it.each([
+  { reason: 'input_ceiling', input: 8193, output: 120, writes: 0 },
+  { reason: 'output_ceiling', input: 350, output: 8193, writes: 0 },
+  { reason: 'reserve_exceeded', input: 8192, output: 8192, writes: 8192 },
+])(
+  'settles valid usage, stops before opening and blocks dispatch for $reason',
+  async ({ reason, input, output, writes }) => {
+    const reported = usageSchema.parse({
+      input_tokens: input,
+      output_tokens: output,
+      total_tokens: input + output,
+      input_tokens_details: {
+        cached_tokens: 0,
+        cache_write_tokens: writes,
+        cache_write_tokens_details: {
+          ttl_30m_tokens: 0,
+          ttl_12h_tokens: writes,
+        },
+      },
+      output_tokens_details: { reasoning_tokens: 30 },
+    })
+    const transport = fixture({
+      start: () =>
+        backgroundResponse(model, responseId, workshop, 'completed', reported),
+    })
+    const key = randomUUID()
+    await submit(key)
+    await vi.advanceTimersByTimeAsync(10)
+    expect(await status(key)).toMatchObject({
+      status: 'failed',
+      diagnostic: { reason },
+    })
+    expect(
+      query(
+        "SELECT billing_state, actual_nano, reserved_nano FROM usage_records WHERE operation = 'generate'",
+      ),
+    ).toEqual({
+      billing_state: 'settled',
+      actual_nano: (input - writes) * 2000 + writes * 5000 + output * 10000,
+      reserved_nano: 102_400_000,
+    })
+    expect(query('SELECT blocked FROM ai_budget')).toEqual({
+      blocked: 'reconciliation',
+    })
+    expect((await submit(randomUUID())).json()).toMatchObject({
+      code: 'budget_exceeded',
+    })
+    expect(transport.posts()).toBe(1)
+    expect(transport.counts()).toBe(1)
+  },
+)
+
+it.each([
+  [
+    'usage_missing',
+    (response: Record<string, unknown>) => {
+      response.usage = null
+    },
+  ],
+  [
+    'response_shape',
+    (response: Record<string, unknown>) => {
+      response.output = [{ type: 'reasoning' }]
+    },
+  ],
+  [
+    'response_json',
+    (response: Record<string, unknown>) => {
+      response.output = [
+        { type: 'message', content: [{ type: 'output_text', text: '{' }] },
+      ]
+    },
+  ],
+  [
+    'response_schema',
+    (response: Record<string, unknown>) => {
+      response.output = [
+        {
+          type: 'message',
+          content: [
+            {
+              type: 'output_text',
+              text: JSON.stringify({
+                ...workshop,
+                title: 17,
+                privateFixtureKey: 'privateFixtureValue',
+              }),
+            },
+          ],
+        },
+      ]
+    },
+  ],
+  [
+    'response_refused',
+    (response: Record<string, unknown>) => {
+      response.output = [
+        {
+          type: 'message',
+          content: [{ type: 'refusal', refusal: 'privateFixtureValue' }],
+        },
+      ]
+    },
+  ],
+] as const)(
+  'reports a distinct safe diagnostic for %s',
+  async (reason, modify) => {
+    const transport = fixture({
+      start: async () => {
+        const response = await backgroundResponse(
+          model,
+          responseId,
+          workshop,
+        ).json()
+        modify(response)
+        return Response.json(response)
+      },
+    })
+    const key = randomUUID()
+    await submit(key)
+    await vi.advanceTimersByTimeAsync(10)
+    expect(await status(key)).toMatchObject({
+      status: 'failed',
+      diagnostic: { reason },
+    })
+    expect(transport.posts()).toBe(1)
+    expect(
+      query(
+        "SELECT billing_state FROM usage_records WHERE operation = 'generate'",
+      ),
+    ).toEqual({
+      billing_state: reason === 'usage_missing' ? 'unknown' : 'settled',
+    })
+    const failure = query(
+      "SELECT detail FROM ai_finance_audit WHERE event = 'creation_failure'",
+    ) as { detail: string }
+    expect(failure.detail).not.toMatch(/privateFixtureKey|privateFixtureValue/u)
+    if (reason === 'response_schema') {
+      expect(JSON.parse(failure.detail).issues).toContainEqual({
+        path: ['title'],
+        code: 'invalid_type',
+      })
+      expect(await status(key)).not.toHaveProperty('diagnostic.issues')
+    }
+  },
+)
+
+it('diagnoses a schema-valid world with an unreachable witness as a local world validation failure', async () => {
+  const world = structuredClone(workshop)
+  world.witnesses[0].steps.splice(0, 1)
+  const transport = fixture({
+    start: () => backgroundResponse(model, responseId, world),
+  })
+  const key = randomUUID()
+  await submit(key)
+  await vi.advanceTimersByTimeAsync(10)
+  expect(await status(key)).toMatchObject({
+    status: 'failed',
+    diagnostic: { step: 'validation', reason: 'invalid_definition' },
+  })
+  expect(
+    query(
+      "SELECT billing_state, actual_nano FROM usage_records WHERE operation = 'generate'",
+    ),
+  ).toEqual({ billing_state: 'settled', actual_nano: 1_900_000 })
+  expect(transport.posts()).toBe(1)
+})
+
+it('opens a copy with a historical settled overrun and active exception without revising evidence or unlocking', async () => {
+  const old = persistDispatch(false)
+  const id = old.work.reservations.find(
+    ({ phase }) => phase === 'generate',
+  )!.operationId
+  await vi.advanceTimersByTimeAsync(21_000)
+  const storage = open()
+  try {
+    db((connection) =>
+      connection
+        .prepare(
+          `UPDATE usage_records SET input_upper=5079, reserved_nano=94617500
+      WHERE operation_id = ?`,
+        )
+        .run(id),
+    )
+    storage.finance.recover()
+    storage.finance.allowUnknown(id, 94_617_500n, terms, true)
+    const historical = persistDispatch(true)
+    const part = historical.work.reservations.find(
+      ({ phase }) => phase === 'generate',
+    )!
+    // Legacy dispatch rows stored the attested count as both bound and reserve.
+    db((connection) =>
+      connection
+        .prepare(
+          `UPDATE usage_records SET input_upper=5082, reserved_nano=94625000
+      WHERE operation_id = ?`,
+        )
+        .run(part.operationId),
+    )
+    storage.background.terminal(historical.token, {
+      outcome: 'completed',
+      terminal: true,
+      model,
+      tier: 'default',
+      latencyMs: 179575,
+      usage: {
+        ...tokenUsage,
+        input_tokens: 5153,
+        output_tokens: 4427,
+        total_tokens: 9580,
+        input_tokens_details: {
+          cached_tokens: 0,
+          cache_write_tokens: 4908,
+          cache_write_tokens_details: {
+            ttl_30m_tokens: 4908,
+            ttl_12h_tokens: 0,
+          },
+        },
+        output_tokens_details: { reasoning_tokens: 663 },
+      },
+    })
+  } finally {
+    storage.close()
+  }
+  const copy = join(directory, 'historical-copy.sqlite')
+  await backupDatabase(databasePath, copy)
+  expect(await migrateDatabase(copy)).toBeUndefined()
+  const original = openMigratedDatabase(databasePath)
+  const migrated = openMigratedDatabase(copy)
+  try {
+    for (const table of [
+      'usage_records',
+      'ai_budget',
+      'ai_finance_audit',
+      'billing_exceptions',
+    ]) {
+      expect(
+        migrated.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all(),
+      ).toEqual(original.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all())
+    }
+    expect(migrated.prepare('SELECT blocked FROM ai_budget').get()).toEqual({
+      blocked: 'reconciliation',
+    })
+    expect(
+      migrated
+        .prepare(
+          'SELECT COUNT(*) AS n FROM billing_exceptions WHERE resolved_at IS NULL',
+        )
+        .get(),
+    ).toEqual({ n: 1 })
+    expect(
+      migrated
+        .prepare(
+          "SELECT actual_nano, reserved_nano, input_upper FROM usage_records WHERE operation = 'generate' AND billing_state = 'settled'",
+        )
+        .get(),
+    ).toEqual({
+      actual_nano: 57_030_000,
+      reserved_nano: 94_625_000,
+      input_upper: 5082,
+    })
+  } finally {
+    migrated.close()
+    original.close()
+  }
+})

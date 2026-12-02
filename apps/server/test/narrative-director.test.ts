@@ -25,7 +25,23 @@ beforeEach(async () => {
 })
 
 it('revalidates and uses a timely suggestion only in the next committed scene', async () => {
-  const transport = offlineCampaignTransport()
+  const transport = offlineCampaignTransport({
+    async intercept(phase, count, body) {
+      if (count || phase !== 'iw_director_v1') return
+      const input = JSON.parse(body.input[1].content)
+      return ResponseSse(
+        body.model,
+        { opportunity: input.opportunities[0]?.key ?? null },
+        {
+          input_tokens: 381,
+          output_tokens: 120,
+          total_tokens: 501,
+          input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+          output_tokens_details: { reasoning_tokens: 30 },
+        },
+      )
+    },
+  })
   app = buildApp(creatorEnvironment, {
     databasePath,
     aiTransport: { fetch: transport.fetch },
@@ -51,6 +67,24 @@ it('revalidates and uses a timely suggestion only in the next committed scene', 
       )
       .get()
     expect(audit).toEqual({ cause: 'conversation.counter' })
+    expect(
+      db
+        .prepare(
+          `SELECT u.reserved_nano, u.input_upper, a.detail FROM ai_finance_audit a
+      JOIN usage_records u USING (campaign_id, operation_id)
+      WHERE a.event = 'input_count_delta' AND u.operation = 'direct'`,
+        )
+        .get(),
+    ).toEqual({
+      reserved_nano: 25_600_000,
+      input_upper: 4096,
+      detail: JSON.stringify({
+        verifiedInputCount: 350,
+        fundedInputCeiling: 4096,
+        actualInputTokens: 381,
+        delta: 31,
+      }),
+    })
   } finally {
     db.close()
   }

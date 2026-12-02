@@ -143,11 +143,11 @@ function liveTurn(attempt: TurnAttempt, now: number) {
 export function openCampaignStorage(
   path = resolveDatabasePath(),
   clock: () => number = Date.now,
-  gameRecovery = false,
+  gameLedger = false,
 ) {
   const sqlite = storageOperation(() => openMigratedDatabase(path))
   const db = drizzle(sqlite)
-  const finance = createFinance(sqlite, clock, gameRecovery)
+  const finance = createFinance(sqlite, clock, gameLedger)
   const jobs = createCampaignJobs(sqlite, clock, finance.creationBillingStatus)
 
   return {

@@ -102,3 +102,20 @@ export function maximumCost(model: ModelId, input: number, output: number) {
     BigInt(output) * (long ? (rates.output * 3n) / 2n : rates.output)
   )
 }
+
+export type FundedLimits = {
+  inputCeiling: number
+  outputCeiling: number
+  reservedNano: bigint
+}
+
+export function usageFundingViolation(
+  model: ModelId,
+  usage: TokenUsage,
+  limits: FundedLimits,
+) {
+  if (usage.input_tokens > limits.inputCeiling) return 'input_ceiling'
+  if (usage.output_tokens > limits.outputCeiling) return 'output_ceiling'
+  if (priceUsage(model, usage) > limits.reservedNano) return 'reserve_exceeded'
+  return undefined
+}

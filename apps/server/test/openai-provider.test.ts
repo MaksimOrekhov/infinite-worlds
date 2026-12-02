@@ -141,24 +141,37 @@ async function setup(
   }
 }
 
-function generation(body: {
-  model: string
-  input: { content: string }[]
-  text: { format: { name: string } }
-}) {
+function generation(
+  body: {
+    model: string
+    input: { content: string }[]
+    text: { format: { name: string } }
+  },
+  actualUsage = usage,
+) {
   if (body.text.format.name === 'iw_intent_v1')
-    return response(body.model, {
-      result: {
-        kind: 'plan',
-        steps: [{ command: { type: 'wait', minutes: 5 }, requires: [] }],
+    return response(
+      body.model,
+      {
+        result: {
+          kind: 'plan',
+          steps: [{ command: { type: 'wait', minutes: 5 }, requires: [] }],
+        },
       },
-    })
+      'completed',
+      actualUsage,
+    )
   const input = JSON.parse(body.input[1].content)
-  return response(body.model, {
-    lines: [
-      { outcomeId: input.outcomes[0].id, text: 'В тишине гудит вентиляция.' },
-    ],
-  })
+  return response(
+    body.model,
+    {
+      lines: [
+        { outcomeId: input.outcomes[0].id, text: 'В тишине гудит вентиляция.' },
+      ],
+    },
+    'completed',
+    actualUsage,
+  )
 }
 
 it('keeps mock as the default even when an API key exists', async () => {
@@ -551,4 +564,107 @@ it('prices cache and reasoning once and uses the exact count envelope with an of
   expect(manifest.generations).toBe(32)
   expect(manifest.conditionalNanoUsd).toBe('458752000')
   expect(manifest.auxiliaryHttpCalls).toBe(0)
+})
+
+it('funds the full free turn and accepts attestation drift for both interpreter and narrator', async () => {
+  const phaseReserves: number[] = []
+  const fixture = await setup(async (_url, init) => {
+    const body = JSON.parse(String(init?.body))
+    const db = openMigratedDatabase(databasePath)
+    try {
+      const row = db
+        .prepare<[], { input_upper: number; reserved_nano: number }>(
+          "SELECT input_upper, reserved_nano FROM usage_records WHERE billing_state = 'dispatching'",
+        )
+        .get()!
+      expect(row.input_upper).toBe(4096)
+      phaseReserves.push(row.reserved_nano)
+    } finally {
+      db.close()
+    }
+    return generation(body, { ...usage, input_tokens: 215, total_tokens: 275 })
+  })
+  expect((await fixture.submit()).statusCode).toBe(202)
+  await expect
+    .poll(fixture.status)
+    .toMatchObject({ status: 'committed', scene: { worldVersion: 1 } })
+  expect(phaseReserves).toEqual([1_024_000, 15_360_000])
+  const db = openMigratedDatabase(databasePath)
+  try {
+    expect(
+      db
+        .prepare(
+          `SELECT u.operation, a.detail FROM ai_finance_audit a JOIN usage_records u USING (campaign_id, operation_id)
+      WHERE a.event = 'input_count_delta' ORDER BY a.id`,
+        )
+        .all(),
+    ).toEqual(
+      ['interpret', 'narrate'].map((operation) => ({
+        operation,
+        detail: JSON.stringify({
+          verifiedInputCount: 200,
+          fundedInputCeiling: 4096,
+          actualInputTokens: 215,
+          delta: 15,
+        }),
+      })),
+    )
+  } finally {
+    db.close()
+  }
+  expect((await app!.inject('/api/usage')).json()).toMatchObject({
+    blocked: null,
+    reservedNano: '0',
+  })
+})
+
+it('settles an over-reserve streamed interpretation and stops before narration', async () => {
+  const reported = {
+    ...usage,
+    input_tokens: 4096,
+    output_tokens: 1024,
+    total_tokens: 5120,
+    input_tokens_details: {
+      cached_tokens: 0,
+      cache_write_tokens: 4096,
+      cache_write_tokens_details: { ttl_30m_tokens: 0, ttl_12h_tokens: 4096 },
+    },
+  }
+  const fetch = vi.fn<typeof globalThis.fetch>(async (_url, init) =>
+    generation(JSON.parse(String(init?.body)), reported),
+  )
+  const fixture = await setup(fetch, {
+    IW_OPENAI_INTERPRET_MODEL: 'gpt-6.1-terra',
+  })
+  expect((await fixture.submit()).statusCode).toBe(202)
+  await expect.poll(fixture.status).toMatchObject({
+    status: 'failed',
+    error: { code: 'invalid_provider_response' },
+  })
+  expect(fetch).toHaveBeenCalledTimes(1)
+  expect((await app!.inject(fixture.path)).json().scene.worldVersion).toBe(0)
+  expect((await app!.inject('/api/usage')).json()).toMatchObject({
+    confirmedNano: '15360000',
+    reservedNano: '0',
+    blocked: 'reconciliation',
+  })
+  const db = openMigratedDatabase(databasePath)
+  try {
+    expect(
+      db
+        .prepare(
+          "SELECT detail FROM ai_finance_audit WHERE event = 'response_rejected'",
+        )
+        .get(),
+    ).toEqual({ detail: JSON.stringify({ reason: 'reserve_exceeded' }) })
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM usage_records WHERE operation = 'narrate' AND sent_at IS NOT NULL",
+        )
+        .get(),
+    ).toEqual({ n: 0 })
+  } finally {
+    db.close()
+  }
 })

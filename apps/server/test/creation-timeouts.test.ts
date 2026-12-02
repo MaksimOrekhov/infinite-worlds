@@ -194,7 +194,7 @@ it('keeps a lease and one provider call across a healthy 200-second stream, dupl
   expect(Number(lease)).toBeGreaterThan(Date.now())
   expect(transport.calls).toHaveLength(2)
   expect(await usage()).toMatchObject({
-    reservedNano: '113515000',
+    reservedNano: '133120000',
     unknownCount: 0,
   })
   await vi.advanceTimersByTimeAsync(80_000)
@@ -291,7 +291,7 @@ it.each([
       confirmedNano: '0',
       reservedNano: '0',
       unknownCount: 1,
-      unknownNano: '82795000',
+      unknownNano: '102400000',
     })
     expect((await start(key)).json()).toEqual(failed)
     expect((await start(randomUUID())).json()).toMatchObject({

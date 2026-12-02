@@ -14,6 +14,7 @@ import {
   usageSchema,
   type TokenUsage,
 } from '../ai/pricing.ts'
+import { type ResponseProblem } from '../ai/creation-diagnostics.ts'
 import { GameError } from '../game/game-error.ts'
 import { type TurnAttempt } from './contracts.ts'
 import { StorageError } from './errors.ts'
@@ -53,7 +54,8 @@ export type ProviderReport = {
   firstTextMs?: number
   latencyMs: number
   retryAfter?: number
-  block?: 'provider_auth'
+  block?: 'provider_auth' | 'reconciliation'
+  diagnostic?: ResponseProblem
 }
 type Operation = {
   campaign_id: string
@@ -65,6 +67,7 @@ type Operation = {
   input_upper: bigint
   output_limit: bigint
   reserved_nano: bigint
+  request_digest: string | null
   report_digest: string | null
   actual_nano: bigint | null
   actual_model: string | null
@@ -165,6 +168,7 @@ function reportFingerprint(report: ProviderReport) {
     latencyMs,
     retryAfter,
     block,
+    diagnostic,
   } = report
   return createHash('sha256')
     .update(
@@ -181,6 +185,7 @@ function reportFingerprint(report: ProviderReport) {
         latencyMs,
         retryAfter,
         block,
+        diagnostic,
       }),
     )
     .digest('hex')
@@ -195,7 +200,7 @@ function policyJson(policy: BudgetPolicy) {
 export function createFinance(
   db: Database,
   clock: () => number,
-  gameRecovery = false,
+  gameLedger = false,
 ) {
   const operation = db
     .prepare<[string, string], Operation>(
@@ -238,7 +243,7 @@ export function createFinance(
     .safeIntegers()
 
   function applicableException() {
-    return gameRecovery ? activeException.get() : undefined
+    return gameLedger ? activeException.get() : undefined
   }
 
   function admission(exposure = totals(), exception = applicableException()) {
@@ -294,7 +299,7 @@ export function createFinance(
     operationId: string,
     owner?: string,
   ) {
-    if (!gameRecovery) return
+    if (!gameLedger) return
     db.transaction(() => {
       const row = operation.get(campaignId, operationId)
       if (!row || (owner !== undefined && owner !== row.owner)) return
@@ -519,7 +524,7 @@ export function createFinance(
       acceptRemoteRisk: boolean,
     ) {
       if (
-        !gameRecovery ||
+        !gameLedger ||
         !acceptRemoteRisk ||
         evidence.trim().length < 8 ||
         evidence.length > 500
@@ -645,7 +650,7 @@ export function createFinance(
         throw new GameError('attempt_limit')
       const exposure = admission()
       if (
-        (gameRecovery || job || policy.work) &&
+        (gameLedger || job || policy.work) &&
         (exposure.unknown_count > 0n || exposure.uncertain !== 0n)
       )
         throw new GameError('budget_exceeded')
@@ -748,7 +753,7 @@ export function createFinance(
             liveForeground.get(now)
           )
             throw new GameError('provider_busy')
-          if ((gameRecovery || policy.work) && admission().unknown_count > 0n)
+          if ((gameLedger || policy.work) && admission().unknown_count > 0n)
             throw new GameError('budget_exceeded')
           const { campaignId } = turn.attempt
           const part = turn.reservations.find((item) => item.phase === phase)
@@ -800,7 +805,7 @@ export function createFinance(
       turn: FundedWork,
       phase: OperationPhase,
       digest: string,
-      input: number,
+      verifiedInputCount: number,
       policy: BudgetPolicy,
       requireKnownCharges = false,
     ) {
@@ -829,13 +834,20 @@ export function createFinance(
             Number(row.output_limit) !== part.profile.output
           )
             throw new StorageError('conflict')
-          if (BigInt(input) > row.input_upper)
-            throw new GameError('input_limit')
-          const amount = maximumCost(
-            part.profile.model,
-            input,
-            part.profile.output,
+          if (
+            !Number.isSafeInteger(verifiedInputCount) ||
+            verifiedInputCount < 1
           )
+            throw new GameError('input_unverified')
+          if (BigInt(verifiedInputCount) > row.input_upper)
+            throw new GameError('input_limit')
+          // The benchmark intentionally funds the attested input as its exact ceiling.
+          const inputCeiling = gameLedger
+            ? Number(row.input_upper)
+            : verifiedInputCount
+          const amount = gameLedger
+            ? row.reserved_nano
+            : maximumCost(part.profile.model, inputCeiling, part.profile.output)
           if (
             amount > row.reserved_nano ||
             amount > requestLimit(policy, phase)
@@ -844,7 +856,7 @@ export function createFinance(
           verifyBudget(policy, turn.attempt, amount - row.reserved_nano)
           const exposure = admission()
           if (
-            (gameRecovery || requireKnownCharges || 'jobId' in turn.attempt) &&
+            (gameLedger || requireKnownCharges || 'jobId' in turn.attempt) &&
             (exposure.unknown_count > 0n || exposure.uncertain !== 0n)
           )
             throw new GameError('budget_exceeded')
@@ -856,15 +868,27 @@ export function createFinance(
             sent_at = ?, slot_held = 1, input_upper = ?, reserved_nano = ?
           WHERE campaign_id = ? AND operation_id = ?
         `,
-          ).run(digest, now, input, amount, campaignId, row.operation_id)
+          ).run(digest, now, inputCeiling, amount, campaignId, row.operation_id)
           audit.run(
             campaignId,
             row.operation_id,
             'dispatching',
-            amount.toString(),
+            gameLedger
+              ? JSON.stringify({
+                  digest,
+                  verifiedInputCount,
+                  fundedInputCeiling: inputCeiling,
+                  reservedNano: amount.toString(),
+                })
+              : amount.toString(),
             now,
           )
-          return row.operation_id
+          return {
+            operationId: row.operation_id,
+            inputCeiling,
+            outputCeiling: Number(row.output_limit),
+            reservedNano: amount,
+          }
         })
         .immediate()
     },
@@ -1015,6 +1039,44 @@ export function createFinance(
           }),
           now,
         )
+        if (report.diagnostic)
+          audit.run(
+            campaignId,
+            operationId,
+            'response_rejected',
+            JSON.stringify(report.diagnostic),
+            now,
+          )
+        if (gameLedger && usage && row.input_tokens === null) {
+          const attested = db
+            .prepare<[string, string, string | null], { count: number }>(
+              `
+            SELECT json_extract(detail, '$.verifiedInputCount') AS count
+            FROM ai_finance_audit
+            WHERE campaign_id = ? AND operation_id = ? AND event = 'dispatching'
+              AND CASE WHEN json_valid(detail) THEN json_extract(detail, '$.digest') END = ?
+          `,
+            )
+            .get(campaignId, operationId, row.request_digest)
+          if (
+            attested &&
+            Number.isSafeInteger(attested.count) &&
+            usage.input_tokens !== attested.count
+          ) {
+            audit.run(
+              campaignId,
+              operationId,
+              'input_count_delta',
+              JSON.stringify({
+                verifiedInputCount: attested.count,
+                fundedInputCeiling: Number(row.input_upper),
+                actualInputTokens: usage.input_tokens,
+                delta: usage.input_tokens - attested.count,
+              }),
+              now,
+            )
+          }
+        }
         if (state === 'settled') closeException(campaignId, operationId, now)
         const unexpected =
           (terminal && usage && (model !== row.model || tier !== 'default')) ||
@@ -1026,9 +1088,9 @@ export function createFinance(
               BigInt(usage.output_tokens) > row.output_limit))
         if (unexpected || report.block) {
           const reason = unexpected ? 'reconciliation' : report.block
-          db.prepare('UPDATE ai_budget SET blocked = ? WHERE id = 1').run(
-            reason,
-          )
+          db.prepare(
+            "UPDATE ai_budget SET blocked = ? WHERE id = 1 AND (blocked IS NOT 'reconciliation' OR ? = 'reconciliation')",
+          ).run(reason, reason)
           audit.run(campaignId, operationId, 'blocked', reason, now)
         }
         if (report.retryAfter !== undefined) setCooldown(report.retryAfter)
@@ -1141,7 +1203,7 @@ export function createFinance(
         const sum = totals(campaign)
         const global = campaign ? totals() : sum
         const gate = admission(global)
-        const exception = gameRecovery ? activeException.get() : undefined
+        const exception = gameLedger ? activeException.get() : undefined
         const limit = campaign ? policy?.campaign : policy?.application
         const current = recordPolicy.get()
         let blocked: NarrativeUsage['blocked'] = null
@@ -1153,7 +1215,7 @@ export function createFinance(
             blocked = 'cooldown'
           else if (gate.slots >= BigInt(policy.concurrency))
             blocked = 'concurrency'
-          else if (gameRecovery && gate.unknown_count > 0n)
+          else if (gameLedger && gate.unknown_count > 0n)
             blocked = 'reconciliation'
           else if (
             (limit !== undefined &&

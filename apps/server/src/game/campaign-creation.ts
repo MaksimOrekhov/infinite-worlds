@@ -9,6 +9,7 @@ import {
 import { campaignProfiles, type OpenAiConfig } from '../ai/config.ts'
 import {
   CreationFailure,
+  type ResponseProblem,
   creationAbortReason,
   describeCreationProviderFailure,
   providerRequestId,
@@ -17,6 +18,7 @@ import {
 } from '../ai/creation-diagnostics.ts'
 import {
   createOpenAiProvider,
+  financialResponseProblem,
   type AiTransportOptions,
 } from '../ai/responses.ts'
 import { type openCampaignStorage } from '../storage/campaign-storage.ts'
@@ -160,8 +162,7 @@ export function createCampaignCreationService(
       'cancelled',
     ].includes(status ?? '')
     const identity = responseId === row.response_id
-    const expected =
-      model === campaignProfiles.generate.model && tier === 'default'
+    const expected = model === row.funded_model && tier === 'default'
     const usage = usageSchema.safeParse(response.usage).data
     const acceptedUsage = identity && terminal ? usage : undefined
     const metadata = {
@@ -175,23 +176,36 @@ export function createCampaignCreationService(
     }
     if (
       identity &&
-      model === campaignProfiles.generate.model &&
+      model === row.funded_model &&
       (tier == null || tier === 'default') &&
       (status === 'queued' || status === 'in_progress')
     ) {
       background.observe(token, status)
       return true
     }
+    const problem: ResponseProblem | undefined = !identity
+      ? { reason: 'response_identity' }
+      : !isModel(row.funded_model) || model !== row.funded_model
+        ? { reason: 'model_mismatch' }
+        : tier !== 'default' && (terminal || tier != null)
+          ? { reason: 'tier_mismatch' }
+          : !terminal
+            ? { reason: 'response_shape' }
+            : financialResponseProblem(
+                response,
+                row.funded_model,
+                {
+                  inputCeiling: row.input_upper,
+                  outputCeiling: row.output_limit,
+                  reservedNano: BigInt(row.funded_reserve),
+                },
+                acceptedUsage,
+              )
     let diagnostic: CreationDiagnostic | undefined
     let candidate: CampaignDefinition | undefined
-    if (
-      identity &&
-      expected &&
-      terminal &&
-      acceptedUsage &&
-      acceptedUsage.input_tokens <= row.input_upper &&
-      acceptedUsage.output_tokens <= campaignProfiles.generate.output
-    ) {
+    if (problem) {
+      diagnostic = { ...metadata, ...problem }
+    } else {
       try {
         candidate = provider!.parseBackground(response)
       } catch (error) {
@@ -208,8 +222,6 @@ export function createCampaignCreationService(
         )
       }
     }
-    if (!candidate && !diagnostic)
-      diagnostic = { ...metadata, reason: 'invalid_response' }
     background.terminal(
       token,
       {
@@ -232,6 +244,10 @@ export function createCampaignCreationService(
             ? tier
             : undefined,
         usage: acceptedUsage,
+        diagnostic: diagnostic && {
+          reason: diagnostic.reason,
+          issues: diagnostic.issues,
+        },
       },
       diagnostic,
       candidate,
@@ -537,7 +553,7 @@ export function createCampaignCreationService(
             const token = storage.background.begin(
               work,
               input.digest,
-              input.inputUpper,
+              input.verifiedInputCount,
               config!.budget,
               endsAt,
             )
