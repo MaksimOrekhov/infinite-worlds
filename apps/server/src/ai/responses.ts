@@ -2,7 +2,14 @@ import { readFileSync } from 'node:fs'
 import { setTimeout as pause } from 'node:timers/promises'
 import OpenAI from 'openai'
 import { z } from 'zod'
+import { type TurnFailureCode } from '@infinite-worlds/contracts'
 import { GameError } from '../game/game-error.ts'
+import {
+  CreationFailure,
+  describeCreationProviderFailure,
+  providerRequestId,
+  providerResponseId,
+} from './creation-diagnostics.ts'
 import {
   type FundedWork,
   type JobAttempt,
@@ -39,6 +46,7 @@ type Fetch = NonNullable<ConstructorParameters<typeof OpenAI>[0]>['fetch']
 export type InputVerifier = (
   request: ResponsesRequest,
   signal: AbortSignal,
+  observe?: (metadata: { httpStatus: number; requestId?: string }) => void,
 ) => Promise<number | undefined>
 export type AiTransportOptions = {
   fetch?: Fetch
@@ -52,13 +60,19 @@ export function readVerifiedCounts(path: string | undefined) {
 }
 
 export function createCountVerifier(client: OpenAI): InputVerifier {
-  return async (request, signal) =>
-    (
-      await client.responses.inputTokens.count(tokenCountRequest(request), {
+  return async (request, signal, observe) => {
+    const result = await client.responses.inputTokens
+      .count(tokenCountRequest(request), {
         signal,
         maxRetries: 0,
       })
-    ).input_tokens
+      .withResponse()
+    observe?.({
+      httpStatus: result.response.status,
+      requestId: providerRequestId(result.request_id),
+    })
+    return result.data.input_tokens
+  }
 }
 
 function elapsed(start: number) {
@@ -151,6 +165,7 @@ export function createOpenAiProvider(
     apiKey: config.key,
     baseURL: 'https://api.openai.com/v1',
     maxRetries: 0,
+    logLevel: 'off',
     fetch: (url, init) => {
       if (
         !options.fetch &&
@@ -172,19 +187,25 @@ export function createOpenAiProvider(
     signal: AbortSignal,
     capture?: CaptureOutput,
   ): Promise<unknown> {
+    const creationPhase =
+      'jobId' in turn.attempt &&
+      turn.attempt.kind === 'creation' &&
+      (phase === 'generate' || phase === 'opening')
+        ? phase
+        : undefined
     const profile =
       phase === 'interpret' || phase === 'narrate'
         ? config.profiles[phase]
         : campaignProfiles[phase]
     const callMs =
       phase === 'generate'
-        ? 120_000
+        ? 300_000
         : phase === 'opening'
           ? 35_000
           : config.callMs
     const idleMs =
       phase === 'generate'
-        ? 40_000
+        ? 90_000
         : phase === 'opening'
           ? 20_000
           : config.idleMs
@@ -210,14 +231,42 @@ export function createOpenAiProvider(
         config.budget,
         config.countTerms ?? 'Injected offline token verifier',
       )
+      const countTimeout = new AbortController()
+      const timer = setTimeout(
+        () => countTimeout.abort('connect_timeout'),
+        config.connectMs,
+      )
+      const countSignal = AbortSignal.any([signal, countTimeout.signal])
+      let metadata: { httpStatus: number; requestId?: string } | undefined
       try {
-        verified = await verify(
-          body,
-          AbortSignal.any([signal, AbortSignal.timeout(config.connectMs)]),
+        const counted = await verify(body, countSignal, (observed) => {
+          metadata = observed
+        })
+        if (
+          typeof counted !== 'number' ||
+          !Number.isSafeInteger(counted) ||
+          counted < 1
         )
-      } catch {
+          throw new GameError('invalid_provider_response')
+        verified = counted
+      } catch (error) {
+        if (creationPhase)
+          throw new CreationFailure(
+            'input_unverified',
+            describeCreationProviderFailure(
+              {
+                phase: creationPhase,
+                step: 'count',
+                latencyMs: elapsed(countStarted),
+                ...metadata,
+              },
+              countSignal,
+              error,
+            ),
+          )
         throw new GameError('input_unverified')
       } finally {
+        clearTimeout(timer)
         finance.endCount(
           turn.attempt.campaignId,
           verificationId,
@@ -249,12 +298,15 @@ export function createOpenAiProvider(
     const call = new AbortController()
     const upstreamSignal = AbortSignal.any([call.signal, signal])
     const started = performance.now()
-    const connect = setTimeout(() => call.abort(), config.connectMs)
-    const deadline = setTimeout(() => call.abort(), callMs)
+    const connect = setTimeout(
+      () => call.abort('connect_timeout'),
+      config.connectMs,
+    )
+    const deadline = setTimeout(() => call.abort('phase_deadline'), callMs)
     let idle: ReturnType<typeof setTimeout> | undefined
     const resetIdle = () => {
       clearTimeout(idle)
-      idle = setTimeout(() => call.abort(), idleMs)
+      idle = setTimeout(() => call.abort('idle_timeout'), idleMs)
     }
     const report: ProviderReport = {
       outcome: 'transport',
@@ -264,6 +316,28 @@ export function createOpenAiProvider(
     let failure: GameError | undefined
     let answer: unknown
     let response: OpenAI.Responses.Response | undefined
+    let httpStatus: number | undefined
+    let earlyResponseId: string | undefined
+    let streamError: { code?: string | null; type?: string | null } | undefined
+    const creationFailure = (code: TurnFailureCode, error: unknown) =>
+      new CreationFailure(
+        code,
+        describeCreationProviderFailure(
+          {
+            phase: creationPhase!,
+            step: 'response',
+            httpStatus,
+            requestId: report.requestId,
+            responseId: report.responseId ?? earlyResponseId,
+            latencyMs: elapsed(started),
+            terminal: response !== undefined,
+            usageReceived: report.usage !== undefined,
+          },
+          upstreamSignal,
+          error,
+          streamError,
+        ),
+      )
     try {
       const result = await client.responses
         .create(body, {
@@ -274,9 +348,22 @@ export function createOpenAiProvider(
         .withResponse()
       clearTimeout(connect)
       resetIdle()
-      report.requestId = result.request_id ?? undefined
+      httpStatus = result.response.status
+      report.requestId = creationPhase
+        ? providerRequestId(result.request_id)
+        : (result.request_id ?? undefined)
       let buffer = ''
       for await (const event of result.data) {
+        if (
+          creationPhase &&
+          (event.type === 'response.created' ||
+            event.type === 'response.in_progress')
+        )
+          earlyResponseId ??= providerResponseId(event.response?.id)
+        if (creationPhase && event.type === 'error') {
+          streamError = { code: event.code }
+          throw new GameError('temporary')
+        }
         if (
           event.type === 'response.output_item.added' ||
           event.type === 'response.output_text.delta' ||
@@ -319,7 +406,9 @@ export function createOpenAiProvider(
       }
       if (!response) throw new GameError('temporary')
       report.terminal = true
-      report.responseId = response.id
+      report.responseId = creationPhase
+        ? providerResponseId(response.id)
+        : response.id
       report.model = response.model
       report.tier = response.service_tier
       const usage = usageSchema.safeParse(response.usage)
@@ -331,6 +420,10 @@ export function createOpenAiProvider(
         response.service_tier !== 'default'
       )
         throw new GameError('invalid_provider_response')
+      if (creationPhase && (response.status !== 'completed' || response.error))
+        streamError = {
+          code: response.error?.code ?? response.incomplete_details?.reason,
+        }
       answer = readFinal(response, phase)
       if (
         !usage.success ||
@@ -342,7 +435,9 @@ export function createOpenAiProvider(
     } catch (error) {
       if (error instanceof GameError) failure = error
       else if (error instanceof OpenAI.APIError) {
-        report.requestId ??= error.requestID ?? undefined
+        report.requestId ??= creationPhase
+          ? providerRequestId(error.requestID)
+          : (error.requestID ?? undefined)
         if (error.status === 401 || error.status === 403) {
           report.terminal = true
           report.block = 'provider_auth'
@@ -362,6 +457,7 @@ export function createOpenAiProvider(
       }
       failure ??= new GameError('temporary')
       report.outcome = failure.code
+      if (creationPhase) failure = creationFailure(failure.code, error)
     } finally {
       clearTimeout(connect)
       clearTimeout(deadline)
@@ -370,7 +466,10 @@ export function createOpenAiProvider(
       finance.report(turn.attempt.campaignId, operationId, turn.owner, report)
     }
     if (failure) throw failure
-    if (upstreamSignal.aborted) throw new GameError('temporary')
+    if (upstreamSignal.aborted)
+      throw creationPhase
+        ? creationFailure('temporary', undefined)
+        : new GameError('temporary')
     return answer
   }
 

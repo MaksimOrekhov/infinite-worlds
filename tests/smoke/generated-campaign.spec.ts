@@ -175,3 +175,70 @@ test('recovers creation after reload without editing its brief or resending the 
     await mock.cleanup()
   }
 })
+
+test('recovers the failed status without offering another paid attempt while the charge is unknown', async ({
+  page,
+}) => {
+  const mock = await setup(page, 'generation-http-error')
+  try {
+    await page.goto('/#/new')
+    await page.getByLabel('Пожелания').fill('Сохранить анкету при сбое')
+    await page
+      .getByRole('button', { name: 'Создать приключение', exact: true })
+      .click()
+    const alert = page.getByRole('alert')
+    await expect(alert).toContainText('OpenAI вернул ошибку HTTP')
+    await expect(alert).toContainText('Начисление нужно сверить')
+    await expect(alert).not.toContainText('private fixture error')
+    await page.reload()
+    await expect(alert).toContainText('Начисление нужно сверить')
+    await expect(page.getByLabel('Пожелания')).toHaveValue(
+      'Сохранить анкету при сбое',
+    )
+    await expect(
+      page.getByRole('button', { name: 'Повторить подготовку' }),
+    ).toHaveCount(0)
+    await expect(
+      page.getByRole('button', { name: 'Изменить анкету' }),
+    ).toHaveCount(0)
+    await page.getByRole('button', { name: 'Проверить статус' }).click()
+    await expect(alert).toContainText('Повтор пока заблокирован')
+    expect(mock.calls).toHaveLength(2)
+  } finally {
+    await mock.cleanup()
+  }
+})
+
+test('offers manual continuation from the saved world after an unsent scene fails', async ({
+  page,
+}) => {
+  const mock = await setup(page, 'opening-count-error')
+  try {
+    await page.goto('/#/new')
+    await page
+      .getByRole('button', { name: 'Создать приключение', exact: true })
+      .click()
+    const alert = page.getByRole('alert')
+    await expect(alert).toContainText('Подсчёт входных токенов')
+    await expect(alert).toContainText('Мир сохранён')
+    await page.reload()
+    await expect(alert).toContainText('Мир сохранён')
+    expect(mock.calls).toHaveLength(3)
+    await page
+      .getByRole('button', { name: 'Продолжить со стартовой сцены' })
+      .click()
+    await expect(page.locator('.adventure')).toHaveAttribute(
+      'data-world-version',
+      '0',
+    )
+    expect(mock.calls).toEqual([
+      { phase: 'iw_campaign_definition_v1', count: true },
+      { phase: 'iw_campaign_definition_v1', count: false },
+      { phase: 'iw_opening_v1', count: true },
+      { phase: 'iw_opening_v1', count: true },
+      { phase: 'iw_opening_v1', count: false },
+    ])
+  } finally {
+    await mock.cleanup()
+  }
+})

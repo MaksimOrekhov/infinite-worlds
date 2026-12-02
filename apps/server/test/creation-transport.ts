@@ -42,6 +42,7 @@ export function offlineCampaignTransport(
       phase: string,
       count: boolean,
       body: OfflineBody,
+      signal?: AbortSignal,
     ) => Promise<Response | undefined>
   } = {},
 ) {
@@ -56,7 +57,12 @@ export function offlineCampaignTransport(
     if (!count && String(url) !== 'https://api.openai.com/v1/responses')
       throw new Error('Unexpected offline transport path')
     calls.push({ phase, count, bytes: Buffer.byteLength(raw) })
-    const intercepted = await options.intercept?.(phase, count, body)
+    const intercepted = await options.intercept?.(
+      phase,
+      count,
+      body,
+      init?.signal ?? undefined,
+    )
     if (intercepted) return intercepted
     if (count)
       return Response.json({

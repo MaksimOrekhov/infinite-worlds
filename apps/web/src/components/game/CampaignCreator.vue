@@ -9,7 +9,8 @@ const {
   status,
   busy,
   error,
-  missing,
+  canEdit,
+  retryLabel,
   submit,
   edit,
   surprise,
@@ -83,7 +84,7 @@ const fields = [
     >
       {{
         status.stage === 'generating'
-          ? 'Готовим мир и проверяем маршруты…'
+          ? 'Готовим мир и проверяем маршруты. Это может занять несколько минут. После обновления страницы статус восстановится.'
           : 'Создаём стартовую сцену…'
       }}
     </p>
@@ -113,17 +114,15 @@ const fields = [
       </template>
       <template v-else-if="!busy">
         <button
-          v-if="
-            missing || (status?.status === 'failed' && status.error.retryable)
-          "
+          v-if="retryLabel"
           class="ui-button"
           type="button"
           @click="run(true)"
         >
-          Повторить подготовку
+          {{ retryLabel }}
         </button>
         <button
-          v-if="status?.status === 'failed'"
+          v-if="canEdit"
           class="ui-button"
           type="button"
           @click="edit"

@@ -6,6 +6,11 @@ import {
 } from '@infinite-worlds/contracts'
 import { campaignProfiles, type OpenAiConfig } from '../ai/config.ts'
 import {
+  CreationFailure,
+  creationAbortReason,
+  type CreationDiagnostic,
+} from '../ai/creation-diagnostics.ts'
+import {
   createOpenAiProvider,
   type AiTransportOptions,
 } from '../ai/responses.ts'
@@ -21,7 +26,7 @@ import { sceneChoices } from './rules.ts'
 import { validatePlayableCampaign } from './campaign-validation.ts'
 import { type CampaignDefinition } from './campaign-definition.ts'
 
-const creationDeadlineMs = 165_000
+const creationDeadlineMs = 420_000
 const creationLeaseMs = 20_000
 const creationRenewMs = 5_000
 
@@ -69,23 +74,29 @@ export function createCampaignCreationService(
       const active = provider
       const abort = new AbortController()
       const endsAt = clock() + creationDeadlineMs
-      const signal = AbortSignal.any([
-        shutdown.signal,
-        abort.signal,
-        AbortSignal.timeout(creationDeadlineMs),
-      ])
+      const signal = AbortSignal.any([shutdown.signal, abort.signal])
+      const deadline = setTimeout(
+        () => abort.abort('job_deadline'),
+        creationDeadlineMs,
+      )
+      const checkDeadline = () => {
+        if (clock() >= endsAt) abort.abort('job_deadline')
+        signal.throwIfAborted()
+      }
       const heartbeat = setInterval(() => {
         try {
-          storage.jobs.renew(
-            attempt,
-            Math.min(clock() + creationLeaseMs, endsAt),
-          )
+          checkDeadline()
+          // Keep the lease through the deadline so the owner can finalize failure.
+          storage.jobs.renew(attempt, clock() + creationLeaseMs)
         } catch {
-          abort.abort()
+          abort.abort('lease_lost')
         }
       }, creationRenewMs)
 
       async function execute() {
+        let phase: CreationDiagnostic['phase'] = checkpoint
+          ? 'opening'
+          : 'generate'
         try {
           const definition =
             checkpoint ??
@@ -95,10 +106,12 @@ export function createCampaignCreationService(
               storage.finance,
               signal,
             ))
-          signal.throwIfAborted()
-          const scenario = checked(definition)
+          checkDeadline()
+          const scenario = checked(definition, phase)
+          checkDeadline()
           if (!checkpoint) storage.jobs.saveDefinition(attempt, definition)
 
+          phase = 'opening'
           const seed = {
             ...scenario.seed,
             id: attempt.campaignId,
@@ -120,20 +133,23 @@ export function createCampaignCreationService(
             seed.facts,
             { definition },
           )
+          checkDeadline()
           const draft = await active.opening(
             narration.input,
             work,
             storage.finance,
             signal,
           )
-          signal.throwIfAborted()
+          checkDeadline()
           const { choices, choicePlans } = sceneChoices(world, scenario)
+          const blocks = narration.render(draft).blocks
+          checkDeadline()
           storage.createCampaign(
             {
               ...seed,
               scene: {
                 ...seed.scene,
-                blocks: narration.render(draft).blocks,
+                blocks,
                 choices,
               },
               choicePlans,
@@ -142,19 +158,31 @@ export function createCampaignCreationService(
             () => storage.jobs.completeCreation(attempt),
           )
         } catch (error) {
-          const code: TurnFailureCode = shutdown.signal.aborted
-            ? 'interrupted'
-            : error instanceof GameError && error.code !== 'input_unverified'
-              ? error.code
-              : 'temporary'
-          storage.jobs.fail(attempt, code)
+          const reason = creationAbortReason(signal)
+          const code: TurnFailureCode =
+            reason === 'server_shutdown'
+              ? 'interrupted'
+              : error instanceof GameError && error.code !== 'input_unverified'
+                ? error.code
+                : 'temporary'
+          const diagnostic =
+            error instanceof CreationFailure
+              ? error.diagnostic
+              : reason
+                ? { phase, step: 'response' as const, reason }
+                : undefined
+          storage.jobs.fail(attempt, code, diagnostic)
         } finally {
+          clearTimeout(deadline)
           clearInterval(heartbeat)
           storage.finance.releaseUnused(work)
         }
       }
 
-      function checked(definition: CampaignDefinition) {
+      function checked(
+        definition: CampaignDefinition,
+        phase: CreationDiagnostic['phase'],
+      ) {
         try {
           return validatePlayableCampaign(
             attempt.campaignId,
@@ -162,7 +190,11 @@ export function createCampaignCreationService(
             brief.language,
           )
         } catch {
-          throw new GameError('invalid_provider_response')
+          throw new CreationFailure('invalid_provider_response', {
+            phase,
+            step: 'validation',
+            reason: 'invalid_definition',
+          })
         }
       }
 
@@ -175,7 +207,7 @@ export function createCampaignCreationService(
       return { status: 'pending', stage: checkpoint ? 'opening' : 'generating' }
     },
     async stop() {
-      shutdown.abort()
+      shutdown.abort('server_shutdown')
       await Promise.allSettled(running)
     },
   }

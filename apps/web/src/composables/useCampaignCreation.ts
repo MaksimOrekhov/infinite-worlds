@@ -1,10 +1,11 @@
-import { onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import {
   campaignBriefSchema,
   campaignCreationRequestSchema,
   type CampaignBrief,
   type CampaignCreationRequest,
   type CampaignCreationStatus,
+  type CampaignCreationFailureReason,
 } from '@infinite-worlds/contracts'
 import {
   campaignCreationApi,
@@ -14,6 +15,44 @@ import {
 
 const pendingKey = 'infinite-worlds.creation.pending'
 const draftKey = 'infinite-worlds.creation.draft'
+const failureMessages: Record<CampaignCreationFailureReason, string> = {
+  connect_timeout: 'OpenAI не ответил вовремя при подключении.',
+  idle_timeout: 'Поток OpenAI слишком долго не выдавал данные.',
+  phase_deadline: 'Этап превысил отведённое время.',
+  job_deadline: 'Истёк общий срок создания кампании.',
+  server_shutdown: 'Локальный сервер остановился во время создания.',
+  lease_lost: 'Сервер потерял связь с задачей создания.',
+  transport: 'Соединение с OpenAI оборвалось.',
+  http_error: 'OpenAI вернул ошибку HTTP.',
+  provider_terminal: 'OpenAI завершил обработку с ошибкой.',
+  invalid_response: 'Ответ OpenAI не прошёл проверку формата.',
+  invalid_definition:
+    'Сгенерированный мир не прошёл проверку правил и маршрутов.',
+}
+
+function describeCreationFailure(
+  result: Extract<CampaignCreationStatus, { status: 'failed' }>,
+) {
+  const { diagnostic, recovery } = result
+  const description = diagnostic
+    ? [
+        diagnostic.phase === 'generate'
+          ? 'Генерация мира.'
+          : 'Стартовая сцена.',
+        diagnostic.step === 'count' ? 'Подсчёт входных токенов.' : '',
+        failureMessages[diagnostic.reason],
+      ]
+        .filter(Boolean)
+        .join(' ')
+    : describeError(new RequestError(result.error))
+  const action = {
+    reconcile: 'Начисление нужно сверить. Повтор пока заблокирован.',
+    resume_opening: 'Мир сохранён. Можно продолжить со стартовой сцены.',
+    resubmit: 'Генерация не была отправлена. Можно отправить ту же анкету.',
+    unavailable: 'Продолжить с этой попытки нельзя. Анкета сохранена.',
+  }
+  return recovery ? description + ' ' + action[recovery] : description
+}
 const presets = [
   {
     setting: 'Ремонтная мастерская',
@@ -83,6 +122,19 @@ export function useCampaignCreation(
   const error = ref('')
   const missing = ref(false)
   const connection = new AbortController()
+  const canEdit = computed(
+    () =>
+      status.value?.status === 'failed' &&
+      status.value.recovery !== 'reconcile',
+  )
+  const retryLabel = computed(() => {
+    if (missing.value) return 'Повторить подготовку'
+    if (status.value?.status !== 'failed' || !status.value.error.retryable)
+      return ''
+    return status.value.recovery === 'resume_opening'
+      ? 'Продолжить со стартовой сцены'
+      : 'Повторить подготовку'
+  })
   watch(brief, (value) => write(draftKey, value), { deep: true })
   onUnmounted(() => connection.abort())
 
@@ -98,7 +150,7 @@ export function useCampaignCreation(
         ? await campaignCreationApi.submit(request, signal)
         : await campaignCreationApi.status(request.idempotencyKey, signal)
       while (status.value.status === 'pending' && !signal.aborted) {
-        await new Promise((resolve) => setTimeout(resolve, 600))
+        await new Promise((resolve) => setTimeout(resolve, 1000))
         if (signal.aborted) return
         status.value = await campaignCreationApi.status(
           request.idempotencyKey,
@@ -111,7 +163,7 @@ export function useCampaignCreation(
         active.value = undefined
         write(pendingKey, undefined)
       } else if (status.value.status === 'failed') {
-        error.value = describeError(new RequestError(status.value.error))
+        error.value = describeCreationFailure(status.value)
       }
     } catch (failure) {
       if (signal.aborted) return
@@ -143,7 +195,7 @@ export function useCampaignCreation(
     void run(true)
   }
   function edit() {
-    if (busy.value || status.value?.status !== 'failed') return
+    if (busy.value || !canEdit.value) return
     active.value = undefined
     status.value = undefined
     error.value = ''
@@ -168,7 +220,8 @@ export function useCampaignCreation(
     status,
     busy,
     error,
-    missing,
+    canEdit,
+    retryLabel,
     submit,
     edit,
     surprise,
