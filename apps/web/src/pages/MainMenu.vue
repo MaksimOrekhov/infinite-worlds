@@ -276,6 +276,68 @@ h1 span + span {
 [data-contrast='high'] .menu-art {
   opacity: 0.58;
 }
+@media (min-width: 1800px) {
+  .menu-main {
+    grid-template-columns: minmax(0, 0.76fr) minmax(0, 1.24fr);
+    gap: clamp(1.5rem, 3.2vw, 5rem);
+    padding-block: 0;
+  }
+  .menu-main::before {
+    position: absolute;
+    z-index: -1;
+    inset: 3% -5%;
+    content: '';
+    pointer-events: none;
+    background:
+      radial-gradient(
+        ellipse at 74% 48%,
+        transparent 52%,
+        color-mix(in srgb, var(--film-accent) 15%, transparent) 52.15%,
+        transparent 52.27%
+      ),
+      radial-gradient(
+        ellipse at 74% 48%,
+        transparent 64%,
+        color-mix(in srgb, var(--film-accent) 9%, transparent) 64.12%,
+        transparent 64.23%
+      ),
+      linear-gradient(
+          90deg,
+          transparent,
+          color-mix(in srgb, var(--film-accent) 15%, transparent) 58%,
+          transparent
+        )
+        center / 100% 1px no-repeat;
+    mask-image: linear-gradient(
+      90deg,
+      transparent 20%,
+      #000 56%,
+      #000 83%,
+      transparent
+    );
+  }
+  .menu-content {
+    padding-inline-start: clamp(2.6rem, 5vw, 8rem);
+  }
+  .menu-art {
+    width: min(100% + 5rem, 74rem, calc(100svh - 11.4rem));
+  }
+  h1 {
+    font-size: clamp(8.7rem, min(9.4vw, 16.3vh), 14.7rem);
+    margin-block: 1.15rem 1.8rem;
+  }
+  .menu-lede {
+    font-size: clamp(1.18rem, 1vw, 1.56rem);
+    margin-bottom: 2rem;
+  }
+  .menu-actions {
+    width: min(100%, 30rem);
+  }
+  .menu-continue {
+    min-height: 4.25rem;
+    font-size: 1.11rem;
+  }
+}
 @media (max-width: 760px) {
   .menu-main {
     grid-template-columns: minmax(0, 1fr);

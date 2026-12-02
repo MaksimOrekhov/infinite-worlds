@@ -7,6 +7,8 @@ import {
 } from 'motion-v'
 import { computed, onMounted, onUnmounted, ref, useId, watch } from 'vue'
 import { usePreferences } from '../stores/preferences'
+import TelemetryAtlas from './TelemetryAtlas.vue'
+import HorrorAtlas from './HorrorAtlas.vue'
 import type { CreationArt } from '../presentation/creation-art'
 
 const props = withDefaults(
@@ -82,24 +84,19 @@ const motes = Array.from({ length: 44 }, (_, index) => {
   }
 })
 
-const contourPaths = computed(() => {
-  const horror = props.art === 'psychological-horror'
-  return Array.from({ length: 12 }, (_, ring) => {
-    const radius = 43 + ring * 13.3
-    return (
-      Array.from({ length: 81 }, (_, index) => {
-        const angle = (index * Math.PI) / 40
-        const ripple = horror
-          ? 22 * Math.sin(angle * 2 - 0.6) +
-            13 * Math.cos(angle * 5 + ring * 0.23)
-          : 17 * Math.sin(angle * 2 - 0.8) +
-            (8 + ring * 0.57) * Math.sin(angle * 3 + ring * 0.11) +
-            4 * Math.cos(angle * 7 - ring * 0.1)
-        const [px, py] = point(radius + ripple, angle, horror ? 0.72 : 0.9)
-        return (index === 0 ? 'M' : 'L') + px + ' ' + py
-      }).join(' ') + ' Z'
-    )
-  })
+const contourPaths = Array.from({ length: 12 }, (_, ring) => {
+  const radius = 43 + ring * 13.3
+  return (
+    Array.from({ length: 81 }, (_, index) => {
+      const angle = (index * Math.PI) / 40
+      const ripple =
+        17 * Math.sin(angle * 2 - 0.8) +
+        (8 + ring * 0.57) * Math.sin(angle * 3 + ring * 0.11) +
+        4 * Math.cos(angle * 7 - ring * 0.1)
+      const [px, py] = point(radius + ripple, angle, 0.9)
+      return (index === 0 ? 'M' : 'L') + px + ' ' + py
+    }).join(' ') + ' Z'
+  )
 })
 
 const runes = Array.from({ length: 8 }, (_, index) => {
@@ -118,12 +115,24 @@ const runes = Array.from({ length: 8 }, (_, index) => {
     @pointermove="follow"
     @pointerleave="resetParallax"
   >
-    <div class="atlas-halo" />
+    <div
+      v-if="art === 'neutral' || art === 'runes'"
+      class="atlas-halo"
+    />
     <div
       ref="plane"
       class="atlas-plane"
     >
+      <TelemetryAtlas
+        v-if="art === 'sci-fi'"
+        :animate="animate"
+      />
+      <HorrorAtlas
+        v-else-if="art === 'psychological-horror'"
+        :animate="animate"
+      />
       <svg
+        v-else
         viewBox="0 0 720 720"
         fill="none"
         focusable="false"
@@ -177,39 +186,6 @@ const runes = Array.from({ length: 8 }, (_, index) => {
               stop-opacity="0"
             />
           </radialGradient>
-          <linearGradient
-            :id="id + '-scan'"
-            x1="0"
-            x2="0"
-            y1="0"
-            y2="1"
-            gradientUnits="objectBoundingBox"
-          >
-            <stop
-              stop-color="var(--film-lumen)"
-              stop-opacity="0"
-            />
-            <stop
-              offset="1"
-              stop-color="var(--film-lumen)"
-              stop-opacity=".4"
-            />
-          </linearGradient>
-          <pattern
-            :id="id + '-grid'"
-            width="22"
-            height="22"
-            patternUnits="userSpaceOnUse"
-          >
-            <path
-              d="M22 0H0V22"
-              stroke="currentColor"
-              stroke-opacity=".27"
-            />
-          </pattern>
-          <clipPath :id="id + '-scope'">
-            <path d="M360 116 595 238v244L360 604 125 482V238Z" />
-          </clipPath>
         </defs>
 
         <circle
@@ -235,136 +211,7 @@ const runes = Array.from({ length: 8 }, (_, index) => {
           />
         </g>
 
-        <template v-if="art === 'sci-fi'">
-          <path
-            d="M360 116 595 238v244L360 604 125 482V238Z"
-            :fill="'url(#' + id + '-terrain)'"
-            stroke="currentColor"
-            stroke-opacity=".64"
-          />
-          <g :clip-path="'url(#' + id + '-scope)'">
-            <g class="atlas-grid">
-              <path
-                d="M360 116 595 238v244L360 604 125 482V238Z"
-                :fill="'url(#' + id + '-grid)'"
-              />
-              <path
-                d="M60 385h660M360 85v545m-220-150 440-242M138 234l460 242"
-                stroke="currentColor"
-                opacity=".5"
-              />
-            </g>
-            <g class="atlas-scan">
-              <path
-                d="M101 182h519v115H101z"
-                :fill="'url(#' + id + '-scan)'"
-              />
-              <path
-                d="M101 297h519"
-                stroke="currentColor"
-                stroke-width="2"
-              />
-            </g>
-          </g>
-          <g stroke="currentColor">
-            <path
-              class="atlas-brackets"
-              d="M160 205h-43v43m443-43h43v43M117 472v43h43m443-43v43h-43M244 142l116-61 116 61m-232 436 116 61 116-61"
-            />
-            <path
-              class="atlas-trace"
-              pathLength="100"
-              d="M174 373h61l32-51h56l37 69 44-84h44l28 39h69"
-              stroke-width="1.8"
-            />
-            <path
-              d="M110 340h29m-29 12h16m456 20h29m-16-12h16M326 128h68m-53 9h38M330 588h60"
-              opacity=".68"
-            />
-          </g>
-          <g
-            class="atlas-signal"
-            fill="currentColor"
-          >
-            <circle
-              cx="267"
-              cy="322"
-              r="3"
-            />
-            <circle
-              cx="360"
-              cy="391"
-              r="5"
-            />
-            <circle
-              cx="476"
-              cy="346"
-              r="3"
-            />
-          </g>
-        </template>
-
-        <template v-else-if="art === 'psychological-horror'">
-          <path
-            class="atlas-drift"
-            d="M139 486C79 359 171 169 296 137c161-47 292 57 285 193-5 109-147 270-269 251-66-9-132-25-173-95Z"
-            :fill="'url(#' + id + '-terrain)'"
-          />
-          <g
-            class="atlas-fault"
-            stroke="currentColor"
-          >
-            <path
-              d="M105 467c-40-97 46-292 198-336m64-18c103-8 221 74 245 177m-18 159C533 560 430 617 318 600m-18 10c-76-11-151-46-196-104"
-              opacity=".55"
-            />
-            <path
-              d="M394 120 334 246l19 90-71 40 48 70-52 115-9 68m37-248-124 27-85 67m260-139 91-50 67 5 82-48"
-              opacity=".63"
-              stroke-width="1.3"
-            />
-            <path
-              class="atlas-trace"
-              pathLength="100"
-              d="M388 128 334 246l19 90-71 40 48 70-52 115m73-227 97-48 67 5 82-48"
-              stroke-width="2"
-            />
-          </g>
-          <g
-            class="atlas-land atlas-uneven"
-            stroke="currentColor"
-          >
-            <path
-              v-for="(path, index) in contourPaths"
-              :key="index"
-              :d="path"
-              :opacity="0.15 + index * 0.033"
-            />
-          </g>
-          <g class="atlas-ember">
-            <circle
-              cx="449"
-              cy="285"
-              r="66"
-              :fill="'url(#' + id + '-spark)'"
-              opacity=".45"
-            />
-            <circle
-              cx="449"
-              cy="285"
-              r="4"
-              fill="currentColor"
-            />
-            <circle
-              cx="280"
-              cy="376"
-              r="2"
-              fill="currentColor"
-            />
-          </g>
-        </template>
-
-        <template v-else>
+        <g>
           <g
             class="atlas-dial"
             stroke="currentColor"
@@ -528,13 +375,9 @@ const runes = Array.from({ length: 8 }, (_, index) => {
               r="3"
             />
           </g>
-        </template>
+        </g>
       </svg>
     </div>
-    <div
-      v-if="art === 'psychological-horror'"
-      class="atlas-fog"
-    />
   </div>
 </template>
 
@@ -548,14 +391,12 @@ const runes = Array.from({ length: 8 }, (_, index) => {
   overflow: clip;
 }
 .atlas-plane,
-.atlas-halo,
-.atlas-fog {
+.atlas-halo {
   position: absolute;
   inset: 0;
 }
 .atlas-plane,
 .atlas-halo,
-.atlas-fog,
 svg {
   pointer-events: none;
 }
@@ -586,23 +427,8 @@ svg {
 .atlas-orbits,
 .atlas-dial,
 .atlas-land,
-.atlas-motes,
-.atlas-grid,
-.atlas-brackets,
-.atlas-fault,
-.atlas-drift {
+.atlas-motes {
   transform-origin: 50% 50%;
-}
-.atlas-scan {
-  transform: translateY(57px);
-  opacity: 0.64;
-}
-.atlas-fog {
-  background:
-    radial-gradient(ellipse 52% 12% at 45% 39%, #a784a730, transparent 95%),
-    radial-gradient(ellipse 43% 15% at 63% 58%, #b193aa24, transparent 97%),
-    radial-gradient(ellipse 34% 10% at 33% 65%, #b29ab633, transparent 96%);
-  transform: rotate(-17deg);
 }
 [data-animate='true'] .atlas-halo {
   animation: light-drift 29s ease-in-out infinite alternate;
@@ -621,33 +447,6 @@ svg {
 }
 [data-animate='true'] .atlas-trace {
   animation: trace 14s var(--film-ease) infinite;
-}
-[data-animate='true'] .atlas-grid {
-  animation: grid-build 18s var(--film-ease) infinite;
-}
-[data-animate='true'] .atlas-scan {
-  animation: scan 8s linear infinite;
-}
-[data-animate='true'] .atlas-signal {
-  animation: signal 5.7s ease-out infinite;
-}
-[data-animate='true'] .atlas-brackets {
-  animation: bracket 18s var(--film-ease) infinite;
-}
-[data-animate='true'] .atlas-fault {
-  animation: fault 19s ease-in-out infinite alternate;
-}
-[data-animate='true'] .atlas-uneven {
-  animation: contour 23s ease-in-out infinite alternate-reverse;
-}
-[data-animate='true'] .atlas-drift {
-  animation: fault 24s ease-in-out infinite alternate-reverse;
-}
-[data-animate='true'] .atlas-fog {
-  animation: fog 21s ease-in-out infinite alternate;
-}
-[data-animate='true'] .atlas-ember {
-  animation: ember 11s ease-in-out infinite;
 }
 [data-animate='true'] .atlas-runes {
   animation: ember 13s ease-in-out infinite;
@@ -694,65 +493,6 @@ svg {
     stroke-dasharray: 100 0;
     stroke-dashoffset: 0;
     opacity: 0.88;
-  }
-}
-@keyframes grid-build {
-  0%,
-  100% {
-    transform: scale(0.84) rotate(-7deg);
-    opacity: 0.31;
-  }
-  35%,
-  75% {
-    transform: scale(1.08);
-    opacity: 0.93;
-  }
-}
-@keyframes scan {
-  0% {
-    transform: translateY(-198px);
-    opacity: 0;
-  }
-  14%,
-  77% {
-    opacity: 0.78;
-  }
-  100% {
-    transform: translateY(330px);
-    opacity: 0;
-  }
-}
-@keyframes signal {
-  0%,
-  100% {
-    opacity: 0.33;
-  }
-  38% {
-    opacity: 0.95;
-  }
-}
-@keyframes bracket {
-  0%,
-  100% {
-    transform: scale(1.07);
-    opacity: 0.47;
-  }
-  42%,
-  72% {
-    transform: scale(0.93);
-    opacity: 0.88;
-  }
-}
-@keyframes fault {
-  to {
-    transform: translate(-3%, 2%) rotate(-7deg) scale(1.04);
-    opacity: 0.54;
-  }
-}
-@keyframes fog {
-  to {
-    transform: translate(6%, -6%) rotate(-8deg) scale(1.14);
-    opacity: 0.47;
   }
 }
 @keyframes ember {

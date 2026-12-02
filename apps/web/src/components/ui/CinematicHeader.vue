@@ -48,7 +48,7 @@ defineProps<{ home?: boolean }>()
   align-items: center;
   justify-content: space-between;
   gap: 0.65rem;
-  min-height: 4.55rem;
+  min-height: var(--film-header-height);
   border-bottom: 1px solid var(--film-line);
 }
 .wordmark,

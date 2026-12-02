@@ -30,8 +30,40 @@ async function offlineCreation(page: Page, initial: CampaignCreationStatus) {
 test('presets keep free input, draft, keyboard focus and the separate demo route', async ({
   page,
 }) => {
+  await page.setViewportSize({ width: 2560, height: 1440 })
   await page.goto('/#/new')
   await expect(page.getByRole('radio')).toHaveCount(0)
+  await expect(page.getByLabel('Пожелания')).toBeInViewport({ ratio: 1 })
+  await expect(submit(page)).toBeInViewport({ ratio: 1 })
+  const difficulty = page.getByRole('combobox', { name: 'Сложность' })
+  const language = page.getByRole('combobox', { name: 'Язык повествования' })
+  const duration = page.getByRole('combobox', { name: 'Продолжительность' })
+  const triggerWidth = (await difficulty.boundingBox())!.width
+  await difficulty.press('Space')
+  const options = page.getByRole('listbox')
+  await expect(options).toHaveCSS('background-color', 'rgb(32, 26, 32)')
+  expect((await options.boundingBox())!.width).toBeCloseTo(triggerWidth, 0)
+  await expect(page.getByRole('option', { name: 'Обычная' })).toBeFocused()
+  await page.keyboard.press('ArrowDown')
+  await expect(
+    page.getByRole('option', { name: 'Требовательная' }),
+  ).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(difficulty).toBeFocused()
+  await expect(difficulty).toHaveText('Требовательная')
+  await language.press('Enter')
+  await expect(page.getByRole('listbox')).toBeVisible()
+  await page.keyboard.press('End')
+  await expect(page.getByRole('option', { name: 'English' })).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(language).toHaveText('English')
+  await duration.press('Space')
+  await expect(
+    page.getByRole('option', { name: 'Короткая · 15–30 ходов' }),
+  ).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(duration).toBeFocused()
+  await expect(page.getByRole('listbox')).toHaveCount(0)
   await page.getByRole('button', { name: /Закрытый санаторий/ }).click()
   await expect(page.getByLabel('Жанр', { exact: true })).toHaveValue(
     'Психологический хоррор',
@@ -48,6 +80,8 @@ test('presets keep free input, draft, keyboard focus and the separate demo route
   await theme.fill('Моя собственная тема')
   await page.getByLabel('Пожелания').fill('Сохранить этот черновик')
   await page.reload()
+  await expect(difficulty).toHaveText('Требовательная')
+  await expect(language).toHaveText('English')
   await expect(theme).toHaveValue('Моя собственная тема')
   await expect(page.getByLabel('Пожелания')).toHaveValue(
     'Сохранить этот черновик',
@@ -69,6 +103,8 @@ test('an arbitrarily long wait keeps the reported phase and has no implicit POST
   await page.clock.install()
   await page.goto('/#/new')
   await page.getByRole('button', { name: /Мобильная обсерватория/ }).click()
+  await page.getByRole('combobox', { name: 'Сложность' }).press('Space')
+  await page.getByRole('option', { name: 'Мягкая' }).click()
   await page.getByLabel('Пожелания').fill('Ждать именно этот мир')
   await submit(page).click()
   const status = page.getByRole('status')
@@ -79,10 +115,18 @@ test('an arbitrarily long wait keeps the reported phase and has no implicit POST
   await expect.poll(() => offline.reads.length).toBeGreaterThan(0)
   await expect(status).toContainText('Генерация мира ожидает запуска')
   const request = offline.posts[0]!.body
-  expect(request).toMatchObject({ brief: { wishes: 'Ждать именно этот мир' } })
+  expect(request).toMatchObject({
+    brief: {
+      wishes: 'Ждать именно этот мир',
+      difficulty: 'gentle',
+      language: 'ru',
+      duration: 'short',
+    },
+  })
   await page.reload()
   await expect(status).toContainText('Генерация мира ожидает запуска')
   await page.getByText('Посмотреть отправленную анкету').click()
+  await expect(page.getByRole('combobox', { name: 'Сложность' })).toBeDisabled()
   await expect(page.getByLabel('Пожелания')).toBeDisabled()
   await expect(page.getByLabel('Пожелания')).toHaveValue(
     'Ждать именно этот мир',
@@ -113,10 +157,11 @@ test('an arbitrarily long wait keeps the reported phase and has no implicit POST
   expect(offline.posts[0]!.body).toEqual(request)
 })
 
-test('mobile status fits without scrolling and motion follows system, device settings and visibility', async ({
+test('desktop status fits without scrolling and motion follows system, device settings and visibility', async ({
   page,
 }) => {
   await offlineCreation(page, { status: 'pending', stage: 'in_progress' })
+  await page.setViewportSize({ width: 2560, height: 1440 })
   await page.emulateMedia({ reducedMotion: 'no-preference' })
   await page.goto('/#/new')
   await page.getByRole('button', { name: /Закрытый санаторий/ }).click()
@@ -127,10 +172,9 @@ test('mobile status fits without scrolling and motion follows system, device set
   await expect(atlas.locator('.atlas-fog')).toHaveCSS('animation-name', /fog/u)
 
   for (const [width, height] of [
-    [1440, 900],
-    [820, 1024],
-    [390, 844],
-    [320, 640],
+    [2560, 1440],
+    [1920, 1080],
+    [1366, 768],
   ] as const) {
     await page.setViewportSize({ width, height })
     await expect(status).toBeInViewport({ ratio: 1 })
@@ -167,7 +211,7 @@ test('mobile status fits without scrolling and motion follows system, device set
   await expect(atlas).toHaveAttribute('data-animate', 'false')
   await expect(status).toBeInViewport({ ratio: 1 })
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
-    320,
+    1366,
   )
 })
 

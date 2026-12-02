@@ -422,6 +422,58 @@ watch(
   background: transparent;
   color: var(--film-text);
 }
+@media (min-width: 1800px) {
+  .constructor {
+    max-width: 117rem;
+    padding-top: clamp(2.8rem, 5.9vh, 5.4rem);
+  }
+  .constructor-intro h1 {
+    font-size: clamp(5.1rem, 4.88vw, 8.15rem);
+  }
+  .constructor-intro p {
+    font-size: 1.24rem;
+    max-width: 54ch;
+    margin-top: 1rem;
+  }
+  .constructor-layout {
+    grid-template-columns: minmax(0, 57rem) minmax(0, 41rem);
+    justify-content: space-between;
+    gap: clamp(3rem, 5.5vw, 9rem);
+    margin-top: 2.45rem;
+  }
+  .editor {
+    gap: 1.35rem;
+  }
+  .preset-options {
+    gap: 0.72rem;
+  }
+  .preset {
+    padding: 1rem 0.85rem;
+    gap: 0.36rem;
+  }
+  .preset svg {
+    width: 2.1rem;
+  }
+  .preset span {
+    font-size: 1rem;
+  }
+  .brief-illustration {
+    min-height: clamp(16rem, 26vh, 24rem);
+  }
+  .brief-illustration svg {
+    width: min(54%, 14.5rem);
+    max-height: 14.5rem;
+  }
+  .brief-summary {
+    padding: 1.3rem 1.55rem;
+  }
+  .brief-summary h2 {
+    font-size: clamp(2.3rem, 2.1vw, 3.35rem);
+  }
+  .form-actions .cinematic-action {
+    min-height: 3.45rem;
+  }
+}
 @media (max-width: 930px) {
   .preset-options {
     grid-template-columns: repeat(2, minmax(0, 1fr));

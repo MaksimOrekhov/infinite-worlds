@@ -172,7 +172,7 @@ const statusMessage = computed(() => {
   justify-items: stretch;
   align-items: start;
   align-content: center;
-  min-height: calc(100svh - 4.55rem);
+  min-height: calc(100svh - var(--film-header-height));
   padding: 1.6rem 0 1.75rem clamp(0rem, 2.4vw, 2.25rem);
   gap: 1.25rem 1rem;
 }
@@ -238,32 +238,14 @@ h1 {
   [data-formation-art='sci-fi'] .formation-art {
     transform: translateY(-2.5%);
   }
-  [data-formation-art='sci-fi'] .formation-art::before {
-    position: absolute;
-    inset: 17% 12%;
-    content: '';
-    pointer-events: none;
-    border-block: 1px solid
-      color-mix(in srgb, var(--film-accent) 24%, transparent);
-    clip-path: polygon(
-      0 0,
-      27% 0,
-      27% 3%,
-      100% 3%,
-      100% 100%,
-      73% 100%,
-      73% 97%,
-      0 97%
-    );
-  }
   [data-formation-art='psychological-horror'] .formation-art {
     width: min(100% + 6rem, 49rem, max(32rem, calc(100svh - 3.5rem)));
     transform: translate(4%, 4%);
     mask-image: radial-gradient(
-      ellipse at 56% 50%,
-      #000 36%,
-      #000b 57%,
-      transparent 73%
+      ellipse at 52% 49%,
+      #000 45%,
+      #000d 63%,
+      transparent 76%
     );
   }
 }
@@ -304,6 +286,37 @@ dd {
 }
 .formation-brief summary:hover {
   color: var(--film-text);
+}
+@media (min-width: 1800px) {
+  .world-formation {
+    grid-template-columns: minmax(0, 0.73fr) minmax(0, 1.27fr);
+    gap: 1.85rem 2rem;
+    padding-inline-start: clamp(2.6rem, 5vw, 8rem);
+  }
+  h1 {
+    max-width: 13ch;
+    font-size: clamp(6.6rem, min(6vw, 12vh), 10rem);
+    margin-block: 0.9rem 1.65rem;
+  }
+  .formation-status {
+    max-width: 43ch;
+    font-size: 1.32rem;
+  }
+  .formation-note {
+    font-size: 1.05rem;
+    max-width: 44ch;
+  }
+  .formation-brief {
+    max-width: 35rem;
+    padding-top: 1.15rem;
+  }
+  .formation-art {
+    width: min(100% + 6rem, 78rem, calc(100svh - 9rem));
+  }
+  [data-formation-art='psychological-horror'] .formation-art {
+    width: min(100% + 13rem, 94rem, calc(100svh - 1rem));
+    transform: translate(2.5%, 2.5%);
+  }
 }
 @media (max-width: 750px) {
   .world-formation {

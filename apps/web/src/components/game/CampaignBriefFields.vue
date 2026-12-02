@@ -2,6 +2,7 @@
 import { ref } from 'vue'
 import type { CampaignBrief } from '@infinite-worlds/contracts'
 import { creationPresets } from '../../presentation/creation-art'
+import BriefSelect from '../ui/BriefSelect.vue'
 
 const brief = defineModel<CampaignBrief>({ required: true })
 defineProps<{ locked?: boolean }>()
@@ -15,6 +16,16 @@ const fields = [
 ] as const
 type Field = (typeof fields)[number]
 const inputs = ref<Partial<Record<Field['key'], HTMLInputElement>>>({})
+const difficulties = [
+  { value: 'gentle', label: 'Мягкая' },
+  { value: 'standard', label: 'Обычная' },
+  { value: 'demanding', label: 'Требовательная' },
+] as const
+const languages = [
+  { value: 'ru', label: 'Русский' },
+  { value: 'en', label: 'English' },
+] as const
+const durations = [{ value: 'short', label: 'Короткая · 15–30 ходов' }] as const
 
 function bindInput(key: Field['key'], element: unknown) {
   if (element instanceof HTMLInputElement) inputs.value[key] = element
@@ -90,27 +101,24 @@ function closeIdeas(event: KeyboardEvent) {
         </details>
       </div>
       <div class="configuration span">
-        <label>
-          Сложность
-          <select v-model="brief.difficulty">
-            <option value="gentle">Мягкая</option>
-            <option value="standard">Обычная</option>
-            <option value="demanding">Требовательная</option>
-          </select>
-        </label>
-        <label>
-          Язык повествования
-          <select v-model="brief.language">
-            <option value="ru">Русский</option>
-            <option value="en">English</option>
-          </select>
-        </label>
-        <label>
-          Продолжительность
-          <select v-model="brief.duration">
-            <option value="short">Короткая · 15–30 ходов</option>
-          </select>
-        </label>
+        <BriefSelect
+          v-model="brief.difficulty"
+          label="Сложность"
+          :choices="difficulties"
+          :disabled="locked"
+        />
+        <BriefSelect
+          v-model="brief.language"
+          label="Язык повествования"
+          :choices="languages"
+          :disabled="locked"
+        />
+        <BriefSelect
+          v-model="brief.duration"
+          label="Продолжительность"
+          :choices="durations"
+          :disabled="locked"
+        />
       </div>
       <label class="span">
         Пожелания
@@ -157,7 +165,7 @@ function closeIdeas(event: KeyboardEvent) {
   min-width: 0;
   font-size: 0.88rem;
 }
-.fields :is(input, select, textarea) {
+.fields :is(input, textarea) {
   min-width: 0;
   width: 100%;
   min-height: 2.75rem;
@@ -168,11 +176,11 @@ function closeIdeas(event: KeyboardEvent) {
   background-color: var(--film-panel);
   font: inherit;
 }
-.fields :is(input, select, textarea):focus-visible {
+.fields :is(input, textarea):focus-visible {
   outline: 2px solid var(--film-accent);
   outline-offset: 3px;
 }
-.fields :is(input, select, textarea):disabled {
+.fields :is(input, textarea):disabled {
   opacity: 1;
 }
 .fields textarea {
@@ -219,6 +227,18 @@ function closeIdeas(event: KeyboardEvent) {
   color: var(--film-accent);
   background: var(--film-base);
   outline-offset: -2px;
+}
+@media (min-width: 1800px) {
+  .fields {
+    gap: 0.83rem 1.15rem;
+  }
+  .fields :is(label, :deep(.brief-select)) {
+    font-size: 0.97rem;
+  }
+  .fields :is(input, textarea, :deep(.brief-trigger)) {
+    min-height: 3.05rem;
+    padding-inline: 0.82rem;
+  }
 }
 @media (max-width: 470px) {
   .configuration {

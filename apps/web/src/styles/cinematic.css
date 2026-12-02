@@ -10,6 +10,8 @@
   --film-trail: #60445d;
   --film-lumen: #ffd5a1;
   --film-gutter: clamp(1.125rem, 5vw, 5rem);
+  --film-frame-max: 85rem;
+  --film-header-height: 4.55rem;
   --film-ease: cubic-bezier(0.19, 0.75, 0.3, 1);
   --film-entry: 720ms;
   color: var(--film-text);
@@ -33,16 +35,16 @@
 
 .cinematic-surface[data-art='psychological-horror'],
 .cinematic-surface [data-art='psychological-horror'] {
-  --film-base: #131015;
-  --film-panel: #241d28;
-  --film-text: #f5eaf0;
-  --film-muted: #cfb8c5;
-  --film-accent: #edbdd0;
-  --film-on-accent: #261321;
-  --film-line: #715365;
-  --film-aura: #713e5e;
-  --film-trail: #444264;
-  --film-lumen: #ffaec4;
+  --film-base: #0c0e0e;
+  --film-panel: #1d2020;
+  --film-text: #f1e9db;
+  --film-muted: #c5bdb1;
+  --film-accent: #d7b99b;
+  --film-on-accent: #211713;
+  --film-line: #655b51;
+  --film-aura: #4e625c;
+  --film-trail: #42332d;
+  --film-lumen: #ead9b5;
 }
 
 .cinematic-surface[data-art='runes'],
@@ -62,8 +64,16 @@
 }
 
 .cinematic-frame {
-  width: min(100% - var(--film-gutter) * 2, 85rem);
+  width: min(100% - var(--film-gutter) * 2, var(--film-frame-max));
   margin-inline: auto;
+}
+
+@media (min-width: 1800px) {
+  .cinematic-surface {
+    --film-frame-max: 145rem;
+    --film-gutter: clamp(3.75rem, 5vw, 9.5rem);
+    --film-header-height: 5.65rem;
+  }
 }
 
 .cinematic-kicker {
