@@ -1,5 +1,8 @@
 import { z } from 'zod'
+import { type ActionPlan, type Command } from './action-plan.ts'
+import { witnessCommand } from './campaign-witness.ts'
 import { meetsConditions } from './compiled-campaign.ts'
+import { GameError } from './game-error.ts'
 import { type GameWorld, type Scenario } from './model.ts'
 
 export const futureEventProposal = z.discriminatedUnion('action', [
@@ -88,4 +91,51 @@ export function permitsFutureEvent(
           proposal.shift >= minShift &&
           proposal.shift <= maxShift)),
   )
+}
+
+export function hasEndingAfterEvent(
+  projected: GameWorld,
+  scenario: Scenario,
+  dueTick: number,
+  simulate: (world: GameWorld, plan: ActionPlan, key: string) => GameWorld,
+) {
+  const definition = scenario.generated
+  const minutes = dueTick - projected.campaign.gameTick
+  if (!definition || minutes < 1 || minutes > 60) return false
+  const run = (world: GameWorld, command: Command, key: string) =>
+    simulate(world, { steps: [{ command, requires: [] }] }, key)
+  let afterEvent: GameWorld
+  try {
+    // Let the effect become due without assuming a timely intervention by the player.
+    afterEvent = run(projected, { type: 'wait', minutes }, 'due')
+  } catch {
+    return false
+  }
+  if (afterEvent.narrative?.ending) return true
+
+  // Replay only the definition's bounded witnesses. Targets can cease to be
+  // visible since creation. Try the remaining actions from the state we have.
+  return definition.witnesses.some((witness, index) => {
+    let world = afterEvent
+    for (const step of witness.steps.keys()) {
+      try {
+        const command = witnessCommand(
+          world.campaign.id,
+          definition,
+          index,
+          step,
+        )
+        world = run(world, command, `${index}/${step}`)
+      } catch (error) {
+        if (
+          error instanceof GameError &&
+          error.code === 'invalid_provider_response'
+        )
+          continue
+        return false
+      }
+      if (world.narrative?.ending) return true
+    }
+    return false
+  })
 }

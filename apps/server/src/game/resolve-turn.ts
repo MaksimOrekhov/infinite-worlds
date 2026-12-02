@@ -23,6 +23,7 @@ import {
 import { campaignEntity, meetsConditions } from './compiled-campaign.ts'
 import { emptyNarrativeState } from './campaign-definition.ts'
 import {
+  hasEndingAfterEvent,
   permitsFutureEvent,
   type FutureEventProposal,
 } from './future-events.ts'
@@ -274,21 +275,24 @@ export function resolveTurn(
     }
   }
 
-  function schedule(effectKey: string, delay: number, cause: number) {
-    const id = stableId(turnId, `schedule:${world.lastEventSeq + 1}`)
-    const dueTick = world.campaign.gameTick + delay
-    const originEventSeq = record(
-      'scheduled.created',
-      { scheduledId: id, dueTick },
-      cause,
-    )
-    world.scheduledEvents.push({
-      id,
+  function plannedSchedule(
+    effectKey: string,
+    delay: number,
+    originEventSeq: number,
+  ): ScheduledEvent {
+    return {
+      id: stableId(turnId, `schedule:${originEventSeq}`),
       effectKey,
-      dueTick,
+      dueTick: world.campaign.gameTick + delay,
       originEventSeq,
       resolvedEventSeq: null,
-    })
+    }
+  }
+
+  function createSchedule(item: ScheduledEvent, cause: number) {
+    const { id, effectKey, dueTick, originEventSeq } = item
+    record('scheduled.created', { scheduledId: id, dueTick }, cause)
+    world.scheduledEvents.push(item)
     changes.push({
       type: 'schedule.create',
       id,
@@ -296,6 +300,13 @@ export function resolveTurn(
       dueTick,
       originEventSeq,
     })
+  }
+
+  function schedule(effectKey: string, delay: number, cause: number) {
+    createSchedule(
+      plannedSchedule(effectKey, delay, world.lastEventSeq + 1),
+      cause,
+    )
   }
 
   function applyAdvice() {
@@ -307,27 +318,57 @@ export function resolveTurn(
     )
       return false
     const { proposal, cause } = advice
-    const seq = record('director.' + proposal.action, proposal, cause)
-    const directed = (world.narrative.directed ??= {})
-    directed[proposal.effect] = seq
-    if (proposal.action === 'schedule') {
-      const effect = scenario.effects.find(
-        ({ key }) => key === proposal.effect,
-      )!
-      schedule(effect.key, effect.delay, seq)
+    const seq = world.lastEventSeq + 1
+    const previous = world.scheduledEvents.find(
+      ({ effectKey }) => effectKey === proposal.effect,
+    )
+    const effect = scenario.effects.find(({ key }) => key === proposal.effect)!
+    let planned: ScheduledEvent
+    if (proposal.action === 'reschedule') {
+      if (!previous) return false
+      planned = { ...previous, dueTick: previous.dueTick + proposal.shift }
     } else {
-      const item = world.scheduledEvents.find(
-        ({ effectKey }) => effectKey === proposal.effect,
-      )!
-      const previousTick = item.dueTick
-      item.dueTick += proposal.shift
+      planned = plannedSchedule(effect.key, effect.delay, seq + 1)
+    }
+    const directed = { ...world.narrative.directed, [effect.key]: seq }
+    const projected = {
+      ...world,
+      lastEventSeq: proposal.action === 'schedule' ? seq + 1 : seq,
+      narrative: { ...world.narrative, directed },
+      scheduledEvents: [
+        ...world.scheduledEvents.filter(({ id }) => id !== planned.id),
+        planned,
+      ],
+    }
+    if (
+      !hasEndingAfterEvent(
+        projected,
+        scenario,
+        planned.dueTick,
+        (state, input, key) =>
+          resolveTurn(
+            state,
+            scenario,
+            input,
+            stableId(turnId, 'director-check/' + key),
+          ).world,
+      )
+    )
+      return false
+
+    record('director.' + proposal.action, proposal, cause)
+    world.narrative.directed = directed
+    if (!previous) {
+      createSchedule(planned, seq)
+    } else {
       changes.push({
         type: 'schedule.reschedule',
-        id: item.id,
-        previousTick,
-        dueTick: item.dueTick,
+        id: planned.id,
+        previousTick: previous.dueTick,
+        dueTick: planned.dueTick,
         eventSeq: seq,
       })
+      previous.dueTick = planned.dueTick
     }
     return true
   }
