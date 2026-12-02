@@ -147,7 +147,7 @@ export function sceneChoices(world: GameWorld, scenario: Scenario) {
     command: Exclude<Command, { type: 'parallelAssign' }>
   }[] = [
     {
-      label: `Осмотреть ${here.name}`,
+      label: `Осмотр: ${here.name}`,
       command: { type: 'inspect', locationId: here.id },
     },
     ...targets.leads.map(({ id, label }) => ({
@@ -159,11 +159,11 @@ export function sceneChoices(world: GameWorld, scenario: Scenario) {
       command: { type: 'move' as const, destinationId: id },
     })),
     ...targets.topics.map(({ id, npcId, label }) => ({
-      label: `Поговорить: ${targets.npcs.find((npc) => npc.id === npcId)!.name}, ${label}`,
+      label: `Разговор: ${targets.npcs.find((npc) => npc.id === npcId)!.name} · ${label}`,
       command: { type: 'talk' as const, npcId, topicId: id },
     })),
     ...targets.tasks.map(({ id, npcId, label }) => ({
-      label: `Поручение для ${targets.npcs.find((npc) => npc.id === npcId)!.name}: ${label}`,
+      label: `Поручение: ${targets.npcs.find((npc) => npc.id === npcId)!.name} · ${label}`,
       command: { type: 'assign' as const, npcId, taskId: id },
     })),
     { label: 'Подождать 5 минут', command: { type: 'wait', minutes: 5 } },

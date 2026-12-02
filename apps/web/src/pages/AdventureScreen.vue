@@ -10,10 +10,12 @@ import {
   SlidersHorizontal,
   UsersRound,
 } from '@lucide/vue'
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import ArchiveDocument from '../components/ArchiveDocument.vue'
 import CampaignJournal from '../components/game/CampaignJournal.vue'
+import MockCommandHelp from '../components/game/MockCommandHelp.vue'
+import TurnFeedback from '../components/game/TurnFeedback.vue'
 import SceneAtmosphere from '../components/game/SceneAtmosphere.vue'
 import SceneCue from '../components/narrative/SceneCue.vue'
 import SceneRenderer from '../components/narrative/SceneRenderer.vue'
@@ -46,17 +48,9 @@ const canAct = computed(
   () =>
     adventure.view?.status === 'active' &&
     !adventure.busy &&
-    !adventure.retryRequest,
+    !adventure.recoveryState,
 )
-const pendingText = {
-  idle: '',
-  ready: '',
-  error: '',
-  loading: 'Загружаем приключение…',
-  recovering: 'Проверяем состояние хода…',
-  pending: 'Ход обрабатывается…',
-  syncing: 'Загружаем подтверждённую сцену…',
-}
+const draftInput = ref<HTMLTextAreaElement>()
 const compactViewport = window.matchMedia('(max-width: 56rem)')
 const compact = ref(compactViewport.matches)
 function updateLayout(event: MediaQueryListEvent) {
@@ -91,6 +85,12 @@ onUnmounted(() => {
 function freeText() {
   showAll()
   void adventure.submit({ type: 'freeText', text: adventure.draft })
+}
+async function editFailed() {
+  if (await adventure.editFailed()) {
+    await nextTick()
+    draftInput.value?.focus()
+  }
 }
 function choose(choiceId: string) {
   showAll()
@@ -310,6 +310,7 @@ function choose(choiceId: string) {
             </label>
             <textarea
               id="draft-action"
+              ref="draftInput"
               :value="adventure.draft"
               maxlength="4000"
               rows="2"
@@ -359,33 +360,14 @@ function choose(choiceId: string) {
             Вернуться в библиотеку
           </RouterLink>
         </section>
-        <p
-          v-if="adventure.busy"
-          role="status"
-          class="action-feedback"
-        >
-          {{ pendingText[adventure.phase] }}
-        </p>
-        <div
-          v-if="adventure.error"
-          class="turn-error"
-        >
-          <p
-            class="ui-error"
-            role="alert"
-          >
-            {{ adventure.error }}
-          </p>
-          <button
-            v-if="adventure.retryRequest"
-            type="button"
-            class="ui-button"
-            :disabled="adventure.busy"
-            @click="adventure.retry"
-          >
-            Проверить и повторить
-          </button>
-        </div>
+        <TurnFeedback
+          :phase="adventure.phase"
+          :recovery="adventure.recoveryState"
+          :error="adventure.error"
+          @retry="adventure.retry"
+          @edit="editFailed"
+        />
+        <MockCommandHelp v-if="adventure.view.status === 'active'" />
         <p
           v-if="!adventure.persistent"
           class="action-feedback"
@@ -467,7 +449,7 @@ function choose(choiceId: string) {
         v-if="adventure.busy"
         role="status"
       >
-        {{ pendingText[adventure.phase] }}
+        Загружаем приключение…
       </p>
       <template v-else>
         <h1>Приключение</h1>
@@ -518,9 +500,6 @@ function choose(choiceId: string) {
 .campaign-ending p {
   color: var(--text-muted);
   line-height: 1.55;
-}
-.turn-error p {
-  overflow-wrap: anywhere;
 }
 .adventure-load {
   width: min(100%, 55rem);

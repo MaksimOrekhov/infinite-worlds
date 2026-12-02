@@ -650,3 +650,351 @@ test('refreshes a world changed from another browser context without discarding 
     await second.close()
   }
 })
+
+test('retries a confirmed provider failure and edits the draft after a second failure', async ({
+  page,
+}) => {
+  const id = await create(page, 'Южный створ')
+  const endpoint = '**/api/campaigns/' + id + '/turns'
+  const submissions: unknown[] = []
+  const problem = { code: 'invalid_provider_response', retryable: true }
+  await page.route(endpoint, async (route) => {
+    submissions.push(route.request().postDataJSON())
+    if (submissions.length <= 2)
+      await route.fulfill({ status: 502, json: problem })
+    else await route.continue()
+  })
+  let release = () => {}
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let statusReads = 0
+  await page.route(endpoint + '/*', async (route) => {
+    if (++statusReads === 1) await held
+    await route.fulfill({
+      json: { status: 'failed', reason: 'temporary', error: problem },
+    })
+  })
+
+  const draft = page.getByRole('textbox', { name: 'Ваше действие' })
+  const submit = page.getByRole('button', { name: 'Совершить ход' })
+  const edit = page.getByRole('button', { name: 'Изменить действие' })
+  const retry = page.getByRole('button', { name: 'Проверить и повторить' })
+  await draft.fill('  подожди 5  ')
+  await submit.click()
+  try {
+    await expect(page.getByRole('status')).toContainText(
+      'Проверяем состояние хода',
+    )
+    await expect(edit).toHaveCount(0)
+    await expect(submit).toBeDisabled()
+    await capture(page, '17-recovering')
+  } finally {
+    release()
+  }
+
+  await expect(page.getByRole('alert')).toContainText('Ход завершился ошибкой')
+  await capture(page, '18-confirmed-failure')
+  await retry.click()
+  await expect(edit).toBeVisible()
+  expect(submissions).toHaveLength(2)
+  expect(submissions[1]).toEqual(submissions[0])
+  expect(submissions[0]).toMatchObject({
+    expectedWorldVersion: 0,
+    action: { type: 'freeText', text: 'подожди 5' },
+  })
+  expect((await world(page)).gameTick).toBe(0)
+  await expect(draft).toHaveValue('  подожди 5  ')
+  await edit.click()
+  await expect(draft).toBeFocused()
+  await expect(draft).toHaveValue('  подожди 5  ')
+  await expect(submit).toBeEnabled()
+  await capture(page, '19-edit-action')
+
+  await turn(page, 'подожди 2')
+  expect(submissions[2]).toMatchObject({
+    expectedWorldVersion: 0,
+    action: { type: 'freeText', text: 'подожди 2' },
+  })
+  expect(submissions[2]).not.toMatchObject({
+    idempotencyKey: (submissions[0] as { idempotencyKey: string })
+      .idempotencyKey,
+  })
+  expect((await world(page)).gameTick).toBe(2)
+})
+
+test('keeps an unknown request on reload and prevents abandoning an attempt that is pending again', async ({
+  page,
+}) => {
+  const id = await create(page, 'Муниципальный архив')
+  const endpoint = '**/api/campaigns/' + id + '/turns'
+  let submissions = 0
+  let response: 'missing' | 'failed' | 'pending' = 'missing'
+  await page.route(endpoint, async (route) => {
+    submissions++
+    await route.abort()
+  })
+  await page.route(endpoint + '/*', async (route) => {
+    if (response === 'missing') {
+      await route.fulfill({
+        status: 404,
+        json: { code: 'turn_missing', retryable: false },
+      })
+    } else {
+      await route.fulfill({
+        json:
+          response === 'pending'
+            ? { status: 'pending' }
+            : {
+                status: 'failed',
+                reason: 'temporary',
+                error: { code: 'temporary', retryable: true },
+              },
+      })
+    }
+  })
+  const draft = page.getByRole('textbox', { name: 'Ваше действие' })
+  const submit = page.getByRole('button', { name: 'Совершить ход' })
+  const edit = page.getByRole('button', { name: 'Изменить действие' })
+  await draft.fill('подожди 4')
+  await submit.click()
+  await expect(page.getByRole('alert')).toContainText(
+    'Результат хода пока неизвестен',
+  )
+  const key = await page.evaluate(
+    (id) =>
+      Object.keys(localStorage).find((key) =>
+        key.startsWith('infinite-worlds.turn.v1:' + id + ':'),
+      ),
+    id,
+  )
+  expect(key).toBeDefined()
+  await expect(edit).toHaveCount(0)
+  await expect(submit).toBeDisabled()
+  await page.reload()
+  await expect(page.getByRole('alert')).toContainText(
+    'Результат хода пока неизвестен',
+  )
+  await expect(draft).toHaveValue('подожди 4')
+  await expect(edit).toHaveCount(0)
+  expect(submissions).toBe(1)
+
+  response = 'failed'
+  await page.reload()
+  await expect(edit).toBeVisible()
+  response = 'pending'
+  await edit.click()
+  await expect(page.getByRole('status')).toContainText('Ход обрабатывается')
+  await expect(edit).toHaveCount(0)
+  await expect(submit).toBeDisabled()
+  await page.reload()
+  await expect(page.getByRole('status')).toContainText('Ход обрабатывается')
+  await expect(edit).toHaveCount(0)
+  expect(
+    await page.evaluate((key) => localStorage.getItem(key), key!),
+  ).not.toBeNull()
+  expect(
+    await page.evaluate((key) => sessionStorage.getItem(key), key!),
+  ).not.toBeNull()
+  expect(submissions).toBe(1)
+  await expect(draft).toHaveValue('подожди 4')
+})
+
+test('keeps a confirmed commit through failed synchronization and loads it without resending', async ({
+  page,
+}) => {
+  const id = await create(page, 'Южный створ')
+  let submissions = 0
+  let reads = 0
+  let release = () => {}
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  await page.route('**/api/campaigns/' + id + '/turns', async (route) => {
+    submissions++
+    await route.continue()
+  })
+  await page.route('**/api/campaigns/' + id, async (route) => {
+    if (++reads === 1) await route.abort()
+    else {
+      await held
+      await route.continue()
+    }
+  })
+
+  const draft = page.getByRole('textbox', { name: 'Ваше действие' })
+  await draft.fill('подожди 6')
+  await page.getByRole('button', { name: 'Совершить ход' }).click()
+  try {
+    await expect(page.getByRole('alert')).toContainText('Ход подтверждён')
+    await expect(
+      page.getByRole('button', { name: 'Изменить действие' }),
+    ).toHaveCount(0)
+    await expect(draft).toHaveValue('подожди 6')
+    expect(await version(page)).toBe(0)
+    expect((await world(page)).gameTick).toBe(6)
+
+    await page.getByRole('button', { name: 'Загрузить сцену' }).click()
+    await expect(page.getByRole('status')).toContainText(
+      'Ход подтверждён. Загружаем сцену',
+    )
+    await expect(
+      page.getByRole('button', { name: 'Совершить ход' }),
+    ).toBeDisabled()
+    await capture(page, '20-syncing')
+  } finally {
+    release()
+  }
+  await expect(page.locator('.adventure')).toHaveAttribute(
+    'data-world-version',
+    '1',
+  )
+  await expect(draft).toHaveValue('')
+  expect(submissions).toBe(1)
+  expect((await world(page)).gameTick).toBe(6)
+})
+
+test('recovers two keys of one campaign across tabs without clearing a draft matching another turn', async ({
+  page,
+  context,
+}) => {
+  const id = await create(page, 'Южный створ')
+  const draft = page.getByRole('textbox', { name: 'Ваше действие' })
+  let blockSynchronization = true
+  let ownStorageKey = ''
+  await page.route('**/api/campaigns/' + id + '/turns', async (route) => {
+    ownStorageKey =
+      'infinite-worlds.turn.v1:' +
+      id +
+      ':' +
+      route.request().postDataJSON().idempotencyKey
+    await route.continue()
+  })
+  await page.route('**/api/campaigns/' + id, async (route) => {
+    if (blockSynchronization) await route.abort()
+    else await route.continue()
+  })
+  await draft.fill('подожди 3')
+  await page.getByRole('button', { name: 'Совершить ход' }).click()
+  await expect(page.getByRole('alert')).toContainText('Ход подтверждён')
+  await draft.fill('подожди 5')
+
+  const second = await context.newPage()
+  try {
+    // Reproduce two persisted keys from tabs that each submitted against a
+    // different world version before either tab synchronized.
+    await second.goto('/')
+    const next = {
+      idempotencyKey: crypto.randomUUID(),
+      expectedWorldVersion: 1,
+      action: { type: 'freeText', text: 'подожди 5' },
+    }
+    const response = await second.request.post(
+      '/api/campaigns/' + id + '/turns',
+      {
+        data: next,
+      },
+    )
+    expect(response.ok()).toBe(true)
+    const keys = await second.evaluate(
+      ({ id, next }) => {
+        const prefix = 'infinite-worlds.turn.v1:' + id + ':'
+        localStorage.setItem(prefix + next.idempotencyKey, JSON.stringify(next))
+        sessionStorage.setItem('infinite-worlds.draft.v1:' + id, 'подожди 3')
+        return Object.keys(localStorage).filter((key) => key.startsWith(prefix))
+      },
+      { id, next },
+    )
+    expect(keys).toEqual(
+      expect.arrayContaining([
+        ownStorageKey,
+        'infinite-worlds.turn.v1:' + id + ':' + next.idempotencyKey,
+      ]),
+    )
+    expect(keys).toHaveLength(2)
+
+    const observed: string[] = []
+    await second.route('**/api/campaigns/' + id + '/turns/*', async (route) => {
+      observed.push(route.request().url().split('/').at(-1)!)
+      await route.continue()
+    })
+    await second.goto('/#/adventure/' + id)
+    await expect
+      .poll(() =>
+        second.evaluate(
+          (keys) => keys.map((key) => localStorage.getItem(key)),
+          keys,
+        ),
+      )
+      .toEqual([null, null])
+    expect(observed.sort()).toEqual(
+      [ownStorageKey.split(':').at(-1), next.idempotencyKey].sort(),
+    )
+    await expect(
+      second.getByRole('textbox', { name: 'Ваше действие' }),
+    ).toHaveValue('подожди 3')
+    expect(
+      await page.evaluate((key) => sessionStorage.getItem(key), ownStorageKey),
+    ).not.toBeNull()
+
+    blockSynchronization = false
+    await page.reload()
+    await expect(page.locator('.adventure')).toHaveAttribute(
+      'data-world-version',
+      '2',
+    )
+    await expect
+      .poll(() =>
+        page.evaluate((key) => sessionStorage.getItem(key), ownStorageKey),
+      )
+      .toBeNull()
+    await expect(draft).toHaveValue('подожди 5')
+    expect((await world(page)).gameTick).toBe(8)
+  } finally {
+    await second.close()
+  }
+})
+
+test('shows generic mock syntax and lets the player replace a final rejection', async ({
+  page,
+}) => {
+  await create(page, 'Южный створ')
+  const help = page.locator('.command-help')
+  await help.getByText('Команды тестового режима').click()
+  await expect(help).toContainText(
+    'Тестовый рассказчик понимает только эти форматы',
+  )
+  for (const command of [
+    'перейди',
+    'осмотри',
+    'поговори',
+    'поручи',
+    'проверь',
+    'подожди',
+    'затем',
+    'если получилось',
+    'параллельно',
+  ])
+    await expect(help).toContainText(command)
+  await expect(help).not.toContainText(
+    /Сана|Марк|закрытый отсек|архивная запись/i,
+  )
+  await expect(
+    page.getByRole('button', { name: 'Осмотр: кают-компания' }),
+  ).toBeVisible()
+  const draft = page.getByRole('textbox', { name: 'Ваше действие' })
+  await draft.fill('неизвестная команда')
+  await page.getByRole('button', { name: 'Совершить ход' }).click()
+  await expect(page.getByRole('alert')).toContainText(
+    'Мир не принял это действие',
+  )
+  await expect(
+    page.getByRole('button', { name: 'Проверить и повторить' }),
+  ).toHaveCount(0)
+  await expect(
+    page.getByRole('button', { name: 'Изменить действие' }),
+  ).toHaveCount(0)
+  await expect(draft).toHaveValue('неизвестная команда')
+  await turn(page, 'подожди 1 затем подожди 2')
+  expect((await world(page)).gameTick).toBe(3)
+})

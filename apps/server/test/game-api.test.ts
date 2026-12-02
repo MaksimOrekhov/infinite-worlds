@@ -417,6 +417,44 @@ it('rejects injected plan references and invalid narration without publishing wo
   expect(await read(opening.id)).toEqual(opening)
 })
 
+it('keeps the original failed turn after repeated provider errors and accepts a different action', async () => {
+  await app.close()
+  const invalidNarration = {
+    lines: [{ outcomeId: randomUUID(), templateId: randomUUID() }],
+  }
+  const narrate = vi
+    .fn(mockNarrative.narrate)
+    .mockResolvedValueOnce(invalidNarration)
+    .mockResolvedValueOnce(invalidNarration)
+  app = buildApp(
+    { LOG_LEVEL: 'silent' },
+    { databasePath, provider: { ...mockNarrative, narrate } },
+  )
+  const opening = await create()
+  const originalKey = randomUUID()
+  const statusUrl = `/api/campaigns/${opening.id}/turns/${originalKey}`
+  const problem = { code: 'invalid_provider_response', retryable: true }
+  const failed = { status: 'failed', reason: 'temporary', error: problem }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = await command(opening.id, 0, 'подожди 5', originalKey)
+    expect(response.statusCode).toBe(502)
+    expect(response.json()).toEqual(problem)
+    expect((await app.inject({ url: statusUrl })).json()).toEqual(failed)
+    expect(await read(opening.id)).toEqual(opening)
+  }
+  expect(narrate).toHaveBeenCalledTimes(2)
+  const different = await command(opening.id, 0, 'подожди 2')
+  expect(different.statusCode, different.body).toBe(200)
+  expect((await read(opening.id)).gameTick).toBe(2)
+  expect((await app.inject({ url: statusUrl })).json()).toEqual(failed)
+  expect(
+    (await command(opening.id, 0, 'подожди 5', originalKey)).json(),
+  ).toEqual({
+    code: 'version_conflict',
+    retryable: false,
+  })
+})
+
 it('times out a provider that ignores abort, retries the same key, and discards the original late result', async () => {
   await app.close()
   const late = Promise.withResolvers<unknown>()
