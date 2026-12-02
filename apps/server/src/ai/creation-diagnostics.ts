@@ -5,10 +5,26 @@ import {
 } from '@infinite-worlds/contracts'
 import { GameError } from '../game/game-error.ts'
 
-export type CreationDiagnostic = {
+export type ResponseProblem = {
+  reason: CampaignCreationFailureReason
+  issues?: { code: string; path: (string | number)[] }[]
+}
+
+export class ResponseFailure extends GameError {
+  readonly problem: ResponseProblem
+
+  constructor(
+    problem: ResponseProblem,
+    code: TurnFailureCode = 'invalid_provider_response',
+  ) {
+    super(code)
+    this.problem = problem
+  }
+}
+
+export type CreationDiagnostic = ResponseProblem & {
   phase: 'generate' | 'opening'
   step: 'count' | 'response' | 'validation'
-  reason: CampaignCreationFailureReason
   httpStatus?: number
   errorCode?: string
   errorType?: string
@@ -120,6 +136,7 @@ export function describeCreationProviderFailure(
   const abort = creationAbortReason(signal)
   if (abort && !input.terminal) reason = abort
   else if (status !== undefined && status >= 400) reason = 'http_error'
+  else if (error instanceof ResponseFailure) reason = error.problem.reason
   else if (terminalError || streamError) reason = 'provider_terminal'
   else if (
     error instanceof OpenAI.APIConnectionTimeoutError &&
@@ -134,6 +151,7 @@ export function describeCreationProviderFailure(
   return {
     ...input,
     reason,
+    issues: error instanceof ResponseFailure ? error.problem.issues : undefined,
     httpStatus,
     requestId: input.requestId ?? providerRequestId(apiError?.requestID),
     errorCode: providerCode(terminalError?.code ?? apiError?.code),

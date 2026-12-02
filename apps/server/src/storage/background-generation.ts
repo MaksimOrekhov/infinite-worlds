@@ -53,6 +53,9 @@ type Row = {
   opening_id: string | null
   sent_at: number
   input_upper: number
+  output_limit: number
+  funded_reserve: string
+  funded_model: string
 }
 export type BackgroundOwner = { id: string; fence: number }
 
@@ -64,7 +67,7 @@ export function createBackgroundGenerations(
 ) {
   const select = db.prepare<[string], Row>(`
     SELECT g.*, j.input_json, j.checkpoint_json, j.lease_until, j.status AS job_status,
-      u.attempt_no, u.owner, u.sent_at, u.input_upper,
+      u.attempt_no, u.owner, u.sent_at, u.input_upper, u.output_limit, u.model AS funded_model, CAST(u.reserved_nano AS TEXT) AS funded_reserve,
       (SELECT o.operation_id FROM usage_records o WHERE o.job_id = g.job_id
         AND o.attempt_no = u.attempt_no AND o.operation = 'opening'
         AND o.billing_state = 'reserved') AS opening_id
@@ -111,7 +114,7 @@ export function createBackgroundGenerations(
     begin(
       work: FundedWork<JobAttempt>,
       digest: string,
-      input: number,
+      verifiedInputCount: number,
       policy: BudgetPolicy,
       deadline: number,
     ) {
@@ -120,11 +123,11 @@ export function createBackgroundGenerations(
           const { jobId, campaignId } = work.attempt
           const now = clock()
           if (deadline <= now) throw new StorageError('attempt_inactive')
-          const id = finance.dispatch(
+          const { operationId } = finance.dispatch(
             work,
             'generate',
             digest,
-            input,
+            verifiedInputCount,
             policy,
             true,
           )
@@ -137,7 +140,7 @@ export function createBackgroundGenerations(
           ).run(
             jobId,
             campaignId,
-            id,
+            operationId,
             deadline,
             now + backgroundLimits.recover,
             now + 2000,

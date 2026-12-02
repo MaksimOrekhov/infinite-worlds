@@ -210,3 +210,36 @@ it('completes 32 settled samples with an explicit lower cap, including a rejecte
     unknownCount: 0,
   })
 })
+
+it('stops strict benchmark on usage above the attestation, even within the model profile and reserve', async () => {
+  const fetch = vi.fn<typeof globalThis.fetch>(async (_url, init) => {
+    const { model } = JSON.parse(String(init?.body))
+    return completed(model, { ...usage, input_tokens: 301, total_tokens: 361 })
+  })
+  await expect(run(fetch)).rejects.toThrow('reconciliation')
+  expect(fetch).toHaveBeenCalledTimes(1)
+  const db = openMigratedDatabase(path)
+  try {
+    expect(
+      db
+        .prepare(
+          'SELECT input_upper, reserved_nano, actual_nano, billing_state FROM usage_records',
+        )
+        .get(),
+    ).toEqual({
+      input_upper: 300,
+      reserved_nano: 549_500,
+      actual_nano: 60_100,
+      billing_state: 'settled',
+    })
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM ai_finance_audit WHERE event = 'input_count_delta'",
+        )
+        .get(),
+    ).toEqual({ n: 0 })
+  } finally {
+    db.close()
+  }
+})

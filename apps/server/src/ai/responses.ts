@@ -6,6 +6,8 @@ import { type TurnFailureCode } from '@infinite-worlds/contracts'
 import { GameError } from '../game/game-error.ts'
 import {
   CreationFailure,
+  ResponseFailure,
+  type ResponseProblem,
   describeCreationProviderFailure,
   providerRequestId,
   providerResponseId,
@@ -25,7 +27,15 @@ import {
   type OpenAiConfig,
 } from './config.ts'
 import { campaignDefinitionSchema } from '../game/campaign-definition.ts'
-import { tariffs, tariffVersion, usageSchema } from './pricing.ts'
+import {
+  isModel,
+  tariffVersion,
+  usageSchema,
+  usageFundingViolation,
+  type FundedLimits,
+  type ModelId,
+  type TokenUsage,
+} from './pricing.ts'
 import {
   backgroundRequest,
   intentWire,
@@ -33,6 +43,7 @@ import {
   narrationWire,
   requestDigest,
   responsesRequest,
+  responseSchemaKeys,
   tokenCountRequest,
   type InterpretInput,
   type DirectorInput,
@@ -129,6 +140,20 @@ type ModelOutput = { type: 'text' | 'refusal'; text: string }[]
 type CaptureOutput = (output: ModelOutput) => void
 
 function modelContents(response: OpenAI.Responses.Response) {
+  if (
+    !Array.isArray(response.output) ||
+    response.output.some(
+      (item) =>
+        !item ||
+        typeof item.type !== 'string' ||
+        (item.type === 'message' &&
+          (!Array.isArray(item.content) ||
+            item.content.some(
+              (part) => !part || typeof part.type !== 'string',
+            ))),
+    )
+  )
+    throw new ResponseFailure({ reason: 'response_shape' })
   return response.output
     .filter((item) => item.type === 'message')
     .flatMap(({ content }) => content)
@@ -155,30 +180,38 @@ function readFinal(response: OpenAI.Responses.Response, phase: OperationPhase) {
     contents.some(({ type }) => type === 'refusal') ||
     response.incomplete_details?.reason === 'content_filter'
   )
-    throw new GameError('provider_refused')
+    throw new ResponseFailure(
+      { reason: 'response_refused' },
+      'provider_refused',
+    )
   if (response.status === 'incomplete')
-    throw new GameError('provider_incomplete')
-  if (response.status !== 'completed') throw new GameError('temporary')
+    throw new ResponseFailure(
+      { reason: 'response_incomplete' },
+      'provider_incomplete',
+    )
+  if (response.status !== 'completed')
+    throw new ResponseFailure({ reason: 'provider_terminal' }, 'temporary')
   const [content] = contents
   if (
     contents.length !== 1 ||
     content.type !== 'output_text' ||
+    typeof content.text !== 'string' ||
     response.output.some(
       ({ type }) => type !== 'message' && type !== 'reasoning',
     )
   )
-    throw new GameError('invalid_provider_response')
+    throw new ResponseFailure({ reason: 'response_shape' })
   if (
     phase === 'generate'
       ? Buffer.byteLength(content.text) > 65_536
       : content.text.length > 32_000
   )
-    throw new GameError('invalid_provider_response')
+    throw new ResponseFailure({ reason: 'response_shape' })
   let value: unknown
   try {
     value = JSON.parse(content.text)
   } catch {
-    throw new GameError('invalid_provider_response')
+    throw new ResponseFailure({ reason: 'response_json' })
   }
   const parsed = {
     interpret: intentWire,
@@ -187,8 +220,39 @@ function readFinal(response: OpenAI.Responses.Response, phase: OperationPhase) {
     generate: campaignDefinitionSchema,
     direct: directorWire,
   }[phase].safeParse(value)
-  if (!parsed.success) throw new GameError('invalid_provider_response')
+  if (!parsed.success) {
+    const keys = responseSchemaKeys(phase)
+    const issues = parsed.error.issues.slice(0, 6).map(({ path, code }) => ({
+      code,
+      path: path
+        .slice(0, 10)
+        .map((part) =>
+          typeof part === 'number' && Number.isSafeInteger(part) && part >= 0
+            ? part
+            : typeof part === 'string' && keys.has(part)
+              ? part
+              : '*',
+        ),
+    }))
+    throw new ResponseFailure({ reason: 'response_schema', issues })
+  }
   return parsed.data
+}
+
+export function financialResponseProblem(
+  response: OpenAI.Responses.Response,
+  model: ModelId,
+  limits: FundedLimits,
+  usage: TokenUsage | undefined,
+): ResponseProblem | undefined {
+  if (response.model !== model) return { reason: 'model_mismatch' }
+  if (response.service_tier !== 'default') return { reason: 'tier_mismatch' }
+  if (!usage)
+    return {
+      reason: response.usage == null ? 'usage_missing' : 'usage_invalid',
+    }
+  const reason = usageFundingViolation(model, usage, limits)
+  return reason ? { reason } : undefined
 }
 
 export function createOpenAiProvider(
@@ -281,18 +345,22 @@ export function createOpenAiProvider(
       }
     }
     if (
-      verified !== undefined &&
-      (!Number.isSafeInteger(verified) || verified < 1)
+      verified === undefined ||
+      !Number.isSafeInteger(verified) ||
+      verified < 1
     )
       throw new GameError('input_unverified')
-    const inputUpper = verified ?? tariffs[profile.model].maxInput
-    if (inputUpper > profile.input)
-      throw new GameError(
-        verified === undefined ? 'input_unverified' : 'input_limit',
-      )
+    if (verified > profile.input) {
+      if (creationPhase)
+        throw new CreationFailure('input_limit', {
+          phase: creationPhase,
+          step: 'count',
+          reason: 'input_ceiling',
+        })
+      throw new GameError('input_limit')
+    }
     if (signal.aborted) throw new GameError('temporary')
-
-    return inputUpper
+    return verified
   }
 
   async function send(
@@ -336,7 +404,7 @@ export function createOpenAiProvider(
       while (finance.waitingForDirector(config.budget))
         await pause(25, undefined, { signal })
     }
-    const inputUpper = await verifyInput(
+    const verifiedInputCount = await verifyInput(
       body,
       digest,
       phase,
@@ -346,14 +414,15 @@ export function createOpenAiProvider(
       signal,
       creationPhase,
     )
-    const operationId = finance.dispatch(
+    const funded = finance.dispatch(
       turn,
       phase,
       digest,
-      inputUpper,
+      verifiedInputCount,
       config.budget,
       options.requireKnownCharges,
     )
+    const { operationId } = funded
     const call = new AbortController()
     const upstreamSignal = AbortSignal.any([call.signal, signal])
     const started = performance.now()
@@ -442,7 +511,7 @@ export function createOpenAiProvider(
               ? Buffer.byteLength(buffer) > 65_536
               : buffer.length > 32_000
           )
-            throw new GameError('invalid_provider_response')
+            throw new ResponseFailure({ reason: 'response_shape' })
           const field =
             phase === 'generate'
               ? 'title'
@@ -468,30 +537,53 @@ export function createOpenAiProvider(
       report.responseId = creationPhase
         ? providerResponseId(response.id)
         : response.id
-      report.model = response.model
-      report.tier = response.service_tier
-      const usage = usageSchema.safeParse(response.usage)
-      if (usage.success) report.usage = usage.data
-      if (capture) captureModelOutput(response, capture)
-      // Only a published exact model ID and Standard tier are currently accepted.
-      if (
-        response.model !== profile.model ||
-        response.service_tier !== 'default'
+      report.model =
+        options.requireKnownCharges ||
+        (typeof response.model === 'string' && isModel(response.model))
+          ? response.model
+          : undefined
+      report.tier =
+        options.requireKnownCharges ||
+        ['default', 'flex', 'priority', 'auto', 'scale'].includes(
+          response.service_tier ?? '',
+        )
+          ? response.service_tier
+          : undefined
+      report.usage = usageSchema.safeParse(response.usage).data
+      const problem = financialResponseProblem(
+        response,
+        profile.model,
+        funded,
+        report.usage,
       )
-        throw new GameError('invalid_provider_response')
+      if (capture) captureModelOutput(response, capture)
+      if (
+        problem?.reason === 'model_mismatch' ||
+        problem?.reason === 'tier_mismatch'
+      ) {
+        report.block = 'reconciliation'
+        throw new ResponseFailure(problem)
+      }
       if (creationPhase && (response.status !== 'completed' || response.error))
         streamError = {
           code: response.error?.code ?? response.incomplete_details?.reason,
         }
-      answer = readFinal(response, phase)
+      // Preserve the terminal response diagnosis when usage is also absent.
       if (
-        !usage.success ||
-        usage.data.input_tokens > inputUpper ||
-        usage.data.output_tokens > profile.output
+        !problem ||
+        options.requireKnownCharges ||
+        (response.status !== 'completed' && !report.usage)
       )
-        throw new GameError('invalid_provider_response')
+        answer = readFinal(response, phase)
+      if (
+        problem &&
+        !(options.requireKnownCharges && problem.reason === 'reserve_exceeded')
+      )
+        throw new ResponseFailure(problem)
       report.outcome = 'completed'
     } catch (error) {
+      if (error instanceof ResponseFailure && !options.requireKnownCharges)
+        report.diagnostic = error.problem
       if (error instanceof GameError) failure = error
       else if (error instanceof OpenAI.APIError) {
         report.requestId ??= creationPhase
@@ -534,7 +626,7 @@ export function createOpenAiProvider(
       if (Buffer.byteLength(JSON.stringify(body)) > 65_536)
         throw new GameError('input_limit')
       const digest = requestDigest(body)
-      const inputUpper = await verifyInput(
+      const verifiedInputCount = await verifyInput(
         body,
         digest,
         'generate',
@@ -544,7 +636,7 @@ export function createOpenAiProvider(
         signal,
         'generate',
       )
-      return { body, digest, inputUpper }
+      return { body, digest, verifiedInputCount }
     },
     async backgroundPost(
       body: ReturnType<typeof backgroundRequest>,
@@ -582,7 +674,10 @@ export function createOpenAiProvider(
       }
     },
     parseBackground(response: OpenAI.Responses.Response) {
-      return campaignDefinitionSchema.parse(readFinal(response, 'generate'))
+      // readFinal validates against campaignDefinitionSchema for generate.
+      return readFinal(response, 'generate') as z.infer<
+        typeof campaignDefinitionSchema
+      >
     },
     async interpret(
       input: InterpretInput,

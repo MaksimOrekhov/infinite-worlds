@@ -154,6 +154,21 @@ const formats = {
   direct: zodTextFormat(directorWire.required(), 'iw_director_v1'),
 }
 
+function collectSchemaKeys(value: unknown, keys: Set<string>) {
+  if (!value || typeof value !== 'object') return keys
+  const entries = Object.entries(value)
+  for (const [name, child] of entries) {
+    if (name === 'properties' && child && typeof child === 'object')
+      for (const field of Object.keys(child)) keys.add(field)
+    collectSchemaKeys(child, keys)
+  }
+  return keys
+}
+
+export function responseSchemaKeys(phase: OperationPhase): ReadonlySet<string> {
+  return collectSchemaKeys(formats[phase].schema, new Set<string>())
+}
+
 export function responsesRequest(
   phase: OperationPhase,
   profile: ModelProfile,
