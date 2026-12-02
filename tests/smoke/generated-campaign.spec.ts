@@ -242,3 +242,45 @@ test('offers manual continuation from the saved world after an unsent scene fail
     await mock.cleanup()
   }
 })
+
+test('shows provider background states and resumes status after reload with one generator POST', async ({
+  page,
+}) => {
+  const mock = await setup(page, 'background')
+  try {
+    await page.goto('/#/new')
+    await page.getByLabel('Пожелания').fill('Сохранить эту анкету')
+    await page
+      .getByRole('button', { name: 'Создать приключение', exact: true })
+      .click()
+    await expect(page.getByRole('status')).toContainText(
+      'Генерация мира ожидает запуска',
+    )
+    await expect(page.getByRole('status')).toContainText(
+      'OpenAI генерирует мир',
+    )
+    await page.reload()
+    await expect(page.getByRole('status')).toContainText(
+      'OpenAI генерирует мир',
+    )
+    await expect(page.getByLabel('Пожелания')).toHaveValue(
+      'Сохранить эту анкету',
+    )
+    await expect(page.getByRole('status')).not.toContainText(/resp_|req_|%/u)
+    mock.release()
+    await expect(page.locator('.adventure')).toHaveAttribute(
+      'data-world-version',
+      '0',
+    )
+    expect(
+      mock.calls.filter(
+        ({ phase, count }) => phase === 'iw_campaign_definition_v1' && !count,
+      ),
+    ).toHaveLength(1)
+    expect(mock.calls.filter(({ phase }) => phase === 'retrieve')).toHaveLength(
+      2,
+    )
+  } finally {
+    await mock.cleanup()
+  }
+})

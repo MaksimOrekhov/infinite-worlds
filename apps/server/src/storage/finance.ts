@@ -192,7 +192,11 @@ function policyJson(policy: BudgetPolicy) {
   )
 }
 
-export function createFinance(db: Database, clock: () => number) {
+export function createFinance(
+  db: Database,
+  clock: () => number,
+  gameRecovery = false,
+) {
   const operation = db
     .prepare<[string, string], Operation>(
       'SELECT * FROM usage_records WHERE campaign_id = ? AND operation_id = ?',
@@ -214,7 +218,85 @@ export function createFinance(db: Database, clock: () => number) {
     "SELECT 1 FROM turns WHERE status = 'pending' AND lease_until > ? LIMIT 1",
   )
 
-  function waitingForDirector(policy: BudgetPolicy, exposure = totals()) {
+  const activeException = db
+    .prepare<
+      [],
+      {
+        campaign_id: string
+        operation_id: string
+        reserved_nano: bigint
+        slot_held: bigint
+      }
+    >(
+      `
+    SELECT e.campaign_id, e.operation_id, e.reserved_nano, u.slot_held
+    FROM billing_exceptions e JOIN usage_records u USING (campaign_id, operation_id)
+    WHERE e.resolved_at IS NULL AND u.billing_state = 'unknown'
+      AND u.actual_nano IS NULL AND u.reserved_nano = e.reserved_nano
+  `,
+    )
+    .safeIntegers()
+
+  function admission(exposure = totals()) {
+    const exception = gameRecovery ? activeException.get() : undefined
+    return exception
+      ? {
+          ...exposure,
+          unknown_count: exposure.unknown_count - 1n,
+          uncertain: exposure.uncertain - exception.reserved_nano,
+          slots: exposure.slots - exception.slot_held,
+        }
+      : exposure
+  }
+
+  function closeException(
+    campaignId: string,
+    operationId: string,
+    now: number,
+  ) {
+    const changed = db
+      .prepare(
+        `
+      UPDATE billing_exceptions SET resolved_at = ?
+      WHERE campaign_id = ? AND operation_id = ? AND resolved_at IS NULL
+    `,
+      )
+      .run(now, campaignId, operationId)
+    if (changed.changes)
+      audit.run(campaignId, operationId, 'manual_billing_resolved', null, now)
+  }
+
+  function flagManualConflict(
+    campaignId: string,
+    operationId: string,
+    owner?: string,
+  ) {
+    if (!gameRecovery) return
+    db.transaction(() => {
+      const row = operation.get(campaignId, operationId)
+      if (!row || (owner !== undefined && owner !== row.owner)) return
+      if (
+        !db
+          .prepare(
+            'SELECT 1 FROM billing_exceptions WHERE campaign_id = ? AND operation_id = ?',
+          )
+          .get(campaignId, operationId)
+      )
+        return
+      db.prepare(
+        "UPDATE ai_budget SET blocked = 'reconciliation' WHERE id = 1",
+      ).run()
+      audit.run(
+        campaignId,
+        operationId,
+        'blocked',
+        'conflicting manual billing evidence',
+        clock(),
+      )
+    }).immediate()
+  }
+
+  function waitingForDirector(policy: BudgetPolicy, exposure = admission()) {
     const limit = BigInt(policy.concurrency)
     return (
       exposure.slots >= limit &&
@@ -294,7 +376,7 @@ export function createFinance(db: Database, clock: () => number) {
     const now = clock()
     const rows = db
       .prepare<
-        [number, number],
+        [number, number, number, number],
         { campaign_id: string; operation_id: string; billing_state: string }
       >(
         `
@@ -304,9 +386,18 @@ export function createFinance(db: Database, clock: () => number) {
       WHERE u.billing_state IN ('reserved', 'dispatching')
         AND ((u.turn_id IS NOT NULL AND (t.status <> 'pending' OR t.attempt_no <> u.attempt_no OR t.lease_until <= ?))
           OR (u.job_id IS NOT NULL AND (j.status <> 'pending' OR j.attempt_no <> u.attempt_no OR j.lease_until <= ?)))
+        AND NOT (u.billing_state = 'dispatching' AND EXISTS (
+          SELECT 1 FROM background_generations g WHERE g.campaign_id = u.campaign_id
+            AND g.operation_id = u.operation_id AND g.response_id IS NOT NULL
+            AND g.state IN ('polling', 'paused') AND g.recover_until > ?
+        ))
+        AND NOT (u.operation = 'opening' AND u.billing_state = 'reserved' AND EXISTS (
+          SELECT 1 FROM background_generations g WHERE g.job_id = u.job_id
+            AND g.state IN ('polling', 'staged') AND j.attempt_no = u.attempt_no AND g.deadline_at > ?
+        ))
     `,
       )
-      .all(now, now)
+      .all(now, now, now, now)
     for (const row of rows) {
       const state = row.billing_state === 'reserved' ? 'not_charged' : 'unknown'
       db.prepare(
@@ -370,6 +461,99 @@ export function createFinance(db: Database, clock: () => number) {
   }
 
   return {
+    hasBlockingUnknown() {
+      const state = admission()
+      return state.unknown_count > 0n || state.uncertain !== 0n
+    },
+
+    allowUnknown(
+      operationId: string,
+      expected: bigint,
+      evidence: string,
+      acceptRemoteRisk: boolean,
+    ) {
+      if (
+        !gameRecovery ||
+        !acceptRemoteRisk ||
+        evidence.trim().length < 8 ||
+        evidence.length > 500
+      )
+        throw new StorageError('conflict')
+      return db
+        .transaction(() => {
+          const now = clock()
+          const rows = db
+            .prepare<
+              [number, number, string],
+              Operation & { active: bigint; recoverable: bigint }
+            >(
+              `
+          SELECT u.*, EXISTS (
+            SELECT 1 FROM campaign_jobs j WHERE j.id = u.job_id AND j.status = 'pending' AND j.lease_until > ?
+          ) AS active, EXISTS (
+            SELECT 1 FROM background_generations g WHERE g.job_id = u.job_id AND g.state IN ('polling', 'paused')
+            AND g.response_id IS NOT NULL AND g.recover_until > ?
+          ) AS recoverable
+          FROM usage_records u WHERE u.operation_id = ?
+        `,
+            )
+            .safeIntegers()
+            .all(now, now, operationId)
+          const row = rows[0]
+          const policy = recordPolicy.get()
+          if (
+            rows.length !== 1 ||
+            !row ||
+            row.active ||
+            row.recoverable ||
+            row.billing_state !== 'unknown' ||
+            row.actual_nano !== null ||
+            row.reserved_nano !== expected ||
+            expected <= 0n ||
+            row.slot_held !== 1n ||
+            !policy ||
+            policy.blocked ||
+            policy.retry_after > now
+          )
+            throw new StorageError('conflict')
+          const existing = activeException.get()
+          if (
+            existing?.campaign_id === row.campaign_id &&
+            existing.operation_id === operationId
+          )
+            return false
+          if (
+            existing ||
+            totals().unknown_count !== 1n ||
+            !db
+              .prepare(
+                "SELECT 1 FROM usage_records WHERE campaign_id = ? AND operation_id = ? AND provider = 'openai' AND operation = 'generate' AND job_id IS NOT NULL AND sent_at IS NOT NULL",
+              )
+              .get(row.campaign_id, operationId)
+          )
+            throw new StorageError('conflict')
+          db.prepare(
+            `
+          INSERT INTO billing_exceptions (campaign_id, operation_id, reserved_nano, accepted_at)
+          VALUES (?, ?, ?, ?)
+        `,
+          ).run(row.campaign_id, operationId, expected, now)
+          audit.run(
+            row.campaign_id,
+            operationId,
+            'manual_billing_allowed',
+            JSON.stringify({
+              reservedNano: expected.toString(),
+              acceptsRemoteInflightRisk: true,
+              evidence,
+            }),
+            now,
+          )
+          return true
+        })
+        .immediate()
+    },
+
     recover() {
       db.transaction(reap).immediate()
     },
@@ -413,9 +597,9 @@ export function createFinance(db: Database, clock: () => number) {
       const job = isJob(attempt) ? attempt : null
       if (!job && attempt.attemptNo > policy.maxAttempts)
         throw new GameError('attempt_limit')
-      const exposure = totals()
+      const exposure = admission()
       if (
-        (job || policy.work) &&
+        (gameRecovery || job || policy.work) &&
         (exposure.unknown_count > 0n || exposure.uncertain !== 0n)
       )
         throw new GameError('budget_exceeded')
@@ -518,7 +702,7 @@ export function createFinance(db: Database, clock: () => number) {
             liveForeground.get(now)
           )
             throw new GameError('provider_busy')
-          if (policy.work && totals().unknown_count > 0n)
+          if ((gameRecovery || policy.work) && admission().unknown_count > 0n)
             throw new GameError('budget_exceeded')
           const { campaignId } = turn.attempt
           const part = turn.reservations.find((item) => item.phase === phase)
@@ -612,9 +796,9 @@ export function createFinance(db: Database, clock: () => number) {
           )
             throw new GameError('budget_exceeded')
           verifyBudget(policy, turn.attempt, amount - row.reserved_nano)
-          const exposure = totals()
+          const exposure = admission()
           if (
-            (requireKnownCharges || 'jobId' in turn.attempt) &&
+            (gameRecovery || requireKnownCharges || 'jobId' in turn.attempt) &&
             (exposure.unknown_count > 0n || exposure.uncertain !== 0n)
           )
             throw new GameError('budget_exceeded')
@@ -645,178 +829,187 @@ export function createFinance(db: Database, clock: () => number) {
       owner: string,
       observation: ProviderReport,
     ) {
-      return db
-        .transaction(() => {
-          const row = operation.get(campaignId, operationId)
-          if (
-            !row ||
-            row.owner !== owner ||
-            row.tariff_version !== tariffVersion
+      const finalize = db.transaction(() => {
+        const row = operation.get(campaignId, operationId)
+        if (!row || row.owner !== owner || row.tariff_version !== tariffVersion)
+          throw new StorageError('conflict')
+        const report = {
+          ...observation,
+          usage: observation.usage && usageSchema.parse(observation.usage),
+        }
+        const reportDigest = reportFingerprint(report)
+        if (
+          row.report_digest === reportDigest ||
+          (row.report_digest &&
+            db
+              .prepare(
+                `
+            SELECT 1 FROM ai_finance_audit
+            WHERE campaign_id = ? AND operation_id = ?
+              AND CASE WHEN json_valid(detail) THEN json_extract(detail, '$.reportDigest') END = ?
+          `,
+              )
+              .get(campaignId, operationId, reportDigest))
+        )
+          return false
+        if (
+          !['dispatching', 'unknown', 'unpriced', 'settled'].includes(
+            row.billing_state,
           )
-            throw new StorageError('conflict')
-          const report = {
-            ...observation,
-            usage: observation.usage && usageSchema.parse(observation.usage),
-          }
-          const reportDigest = reportFingerprint(report)
-          if (
-            row.report_digest === reportDigest ||
-            (row.report_digest &&
-              db
-                .prepare(
-                  `
-              SELECT 1 FROM ai_finance_audit
-              WHERE campaign_id = ? AND operation_id = ?
-                AND CASE WHEN json_valid(detail) THEN json_extract(detail, '$.reportDigest') END = ?
-            `,
-                )
-                .get(campaignId, operationId, reportDigest))
-          )
-            return false
-          if (
-            !['dispatching', 'unknown', 'unpriced', 'settled'].includes(
-              row.billing_state,
-            )
-          )
-            throw new StorageError('conflict')
+        )
+          throw new StorageError('conflict')
 
-          const requestId = addEvidence(
-            row.provider_request_id,
-            report.requestId,
-          )
-          const responseId = addEvidence(
-            row.provider_response_id,
-            report.responseId,
-          )
-          const model = addEvidence(row.actual_model, report.model)
-          const tier = addEvidence(row.service_tier, report.tier)
-          const settled = row.billing_state === 'settled'
-          const terminal = row.slot_held === 0n || report.terminal
-          if (report.usage && !terminal) throw new StorageError('conflict')
-          const usage = usageEvidence(row, report.usage)
-          const firstOutputMs =
-            row.first_output_ms ?? report.firstOutputMs ?? null
-          const firstTextMs = row.first_text_ms ?? report.firstTextMs ?? null
-          if (
-            settled &&
-            (row.result !== report.outcome ||
-              (row.latency_ms !== null &&
-                row.latency_ms !== BigInt(report.latencyMs)) ||
-              (row.first_output_ms !== null &&
-                report.firstOutputMs !== undefined &&
-                row.first_output_ms !== BigInt(report.firstOutputMs)) ||
-              (row.first_text_ms !== null &&
-                report.firstTextMs !== undefined &&
-                row.first_text_ms !== BigInt(report.firstTextMs)))
-          )
-            throw new StorageError('conflict')
-          const latencyMs =
-            row.slot_held === 0n && row.latency_ms !== null
-              ? row.latency_ms
-              : report.latencyMs
-          const actual = settled
-            ? row.actual_nano
-            : model && isModel(model) && tier === 'default' && usage
-              ? priceUsage(model, usage)
-              : null
-          const state =
-            actual !== null ? 'settled' : usage ? 'unpriced' : 'unknown'
-          const outcome =
-            row.slot_held === 0n && row.result !== null
-              ? row.result
-              : report.outcome
-          const evidenceAdded =
-            requestId !== row.provider_request_id ||
-            responseId !== row.provider_response_id ||
-            model !== row.actual_model ||
-            tier !== row.service_tier ||
-            (row.input_tokens === null && usage !== undefined) ||
-            firstOutputMs !== row.first_output_ms ||
-            firstTextMs !== row.first_text_ms
-          if (
-            row.report_digest &&
-            state === row.billing_state &&
-            terminal === (row.slot_held === 0n) &&
-            !evidenceAdded
-          )
-            return false
-          const now = clock()
-          const tokenDetail = usage?.input_tokens_details
-          db.prepare(
-            `
-          UPDATE usage_records SET billing_state = ?, status = ?, result = ?, completed_at = ?,
-            slot_held = ?, actual_model = ?, service_tier = ?, actual_nano = ?, report_digest = ?,
-            input_tokens = ?, cached_input_tokens = ?, output_tokens = ?, reasoning_tokens = ?,
-            cache_write_30m = ?, cache_write_12h = ?, provider_request_id = ?, provider_response_id = ?,
-            first_output_ms = ?, first_text_ms = ?, latency_ms = ?
-          WHERE campaign_id = ? AND operation_id = ?
-        `,
-          ).run(
-            state,
-            usage ? 'recorded' : 'unknown',
-            outcome,
-            now,
-            terminal ? 0 : 1,
-            model ?? null,
-            tier ?? null,
-            actual,
+        const requestId = addEvidence(row.provider_request_id, report.requestId)
+        const responseId = addEvidence(
+          row.provider_response_id,
+          report.responseId,
+        )
+        const model = addEvidence(row.actual_model, report.model)
+        const tier = addEvidence(row.service_tier, report.tier)
+        const settled = row.billing_state === 'settled'
+        const terminal = row.slot_held === 0n || report.terminal
+        if (report.usage && !terminal) throw new StorageError('conflict')
+        const usage = usageEvidence(row, report.usage)
+        const firstOutputMs =
+          row.first_output_ms ?? report.firstOutputMs ?? null
+        const firstTextMs = row.first_text_ms ?? report.firstTextMs ?? null
+        if (
+          settled &&
+          (row.result !== report.outcome ||
+            (row.latency_ms !== null &&
+              row.latency_ms !== BigInt(report.latencyMs)) ||
+            (row.first_output_ms !== null &&
+              report.firstOutputMs !== undefined &&
+              row.first_output_ms !== BigInt(report.firstOutputMs)) ||
+            (row.first_text_ms !== null &&
+              report.firstTextMs !== undefined &&
+              row.first_text_ms !== BigInt(report.firstTextMs)))
+        )
+          throw new StorageError('conflict')
+        const latencyMs =
+          row.slot_held === 0n && row.latency_ms !== null
+            ? row.latency_ms
+            : report.latencyMs
+        const actual = settled
+          ? row.actual_nano
+          : model && isModel(model) && tier === 'default' && usage
+            ? priceUsage(model, usage)
+            : null
+        const state =
+          actual !== null ? 'settled' : usage ? 'unpriced' : 'unknown'
+        const outcome =
+          row.slot_held === 0n && row.result !== null
+            ? row.result
+            : report.outcome
+        const evidenceAdded =
+          requestId !== row.provider_request_id ||
+          responseId !== row.provider_response_id ||
+          model !== row.actual_model ||
+          tier !== row.service_tier ||
+          (row.input_tokens === null && usage !== undefined) ||
+          firstOutputMs !== row.first_output_ms ||
+          firstTextMs !== row.first_text_ms
+        if (
+          row.report_digest &&
+          state === row.billing_state &&
+          terminal === (row.slot_held === 0n) &&
+          !evidenceAdded
+        )
+          return false
+        const now = clock()
+        const tokenDetail = usage?.input_tokens_details
+        db.prepare(
+          `
+        UPDATE usage_records SET billing_state = ?, status = ?, result = ?, completed_at = ?,
+          slot_held = ?, actual_model = ?, service_tier = ?, actual_nano = ?, report_digest = ?,
+          input_tokens = ?, cached_input_tokens = ?, output_tokens = ?, reasoning_tokens = ?,
+          cache_write_30m = ?, cache_write_12h = ?, provider_request_id = ?, provider_response_id = ?,
+          first_output_ms = ?, first_text_ms = ?, latency_ms = ?
+        WHERE campaign_id = ? AND operation_id = ?
+      `,
+        ).run(
+          state,
+          usage ? 'recorded' : 'unknown',
+          outcome,
+          now,
+          terminal ? 0 : 1,
+          model ?? null,
+          tier ?? null,
+          actual,
+          reportDigest,
+          usage?.input_tokens ?? null,
+          tokenDetail?.cached_tokens ?? null,
+          usage?.output_tokens ?? null,
+          usage?.output_tokens_details.reasoning_tokens ?? null,
+          tokenDetail?.cache_write_tokens_details?.ttl_30m_tokens ?? null,
+          tokenDetail?.cache_write_tokens_details?.ttl_12h_tokens ?? null,
+          requestId,
+          responseId,
+          firstOutputMs,
+          firstTextMs,
+          latencyMs,
+          campaignId,
+          operationId,
+        )
+        audit.run(
+          campaignId,
+          operationId,
+          state,
+          JSON.stringify({
             reportDigest,
-            usage?.input_tokens ?? null,
-            tokenDetail?.cached_tokens ?? null,
-            usage?.output_tokens ?? null,
-            usage?.output_tokens_details.reasoning_tokens ?? null,
-            tokenDetail?.cache_write_tokens_details?.ttl_30m_tokens ?? null,
-            tokenDetail?.cache_write_tokens_details?.ttl_12h_tokens ?? null,
+            actual: actual?.toString(),
+            before: row.billing_state,
+            outcome,
             requestId,
             responseId,
-            firstOutputMs,
-            firstTextMs,
-            latencyMs,
-            campaignId,
-            operationId,
+            model,
+            tier,
+            usage,
+            tariff: row.tariff_version,
+          }),
+          now,
+        )
+        if (state === 'settled') closeException(campaignId, operationId, now)
+        const unexpected =
+          (terminal && usage && (model !== row.model || tier !== 'default')) ||
+          (model && model !== row.model) ||
+          (tier && tier !== 'default') ||
+          (actual !== null && actual > row.reserved_nano) ||
+          (usage &&
+            (BigInt(usage.input_tokens) > row.input_upper ||
+              BigInt(usage.output_tokens) > row.output_limit))
+        if (unexpected || report.block) {
+          const reason = unexpected ? 'reconciliation' : report.block
+          db.prepare('UPDATE ai_budget SET blocked = ? WHERE id = 1').run(
+            reason,
           )
-          audit.run(
-            campaignId,
-            operationId,
-            state,
-            JSON.stringify({
-              reportDigest,
-              actual: actual?.toString(),
-              before: row.billing_state,
-              outcome,
-              requestId,
-              responseId,
-              model,
-              tier,
-              usage,
-              tariff: row.tariff_version,
-            }),
-            now,
-          )
-          const unexpected =
-            (terminal &&
-              usage &&
-              (model !== row.model || tier !== 'default')) ||
-            (model && model !== row.model) ||
-            (tier && tier !== 'default') ||
-            (actual !== null && actual > row.reserved_nano) ||
-            (usage &&
-              (BigInt(usage.input_tokens) > row.input_upper ||
-                BigInt(usage.output_tokens) > row.output_limit))
-          if (unexpected || report.block) {
-            const reason = unexpected ? 'reconciliation' : report.block
-            db.prepare('UPDATE ai_budget SET blocked = ? WHERE id = 1').run(
-              reason,
-            )
-            audit.run(campaignId, operationId, 'blocked', reason, now)
-          }
-          if (report.retryAfter !== undefined)
-            db.prepare(
-              'UPDATE ai_budget SET retry_after = MAX(retry_after, ?) WHERE id = 1',
-            ).run(report.retryAfter)
-          return true
-        })
-        .immediate()
+          audit.run(campaignId, operationId, 'blocked', reason, now)
+        }
+        if (report.retryAfter !== undefined)
+          db.prepare(
+            'UPDATE ai_budget SET retry_after = MAX(retry_after, ?) WHERE id = 1',
+          ).run(report.retryAfter)
+        return true
+      }).immediate
+      try {
+        return finalize()
+      } catch (error) {
+        if (error instanceof StorageError && error.code === 'conflict')
+          flagManualConflict(campaignId, operationId, owner)
+        throw error
+      }
+    },
+
+    blockDispatch(
+      campaignId: string,
+      operationId: string,
+      block: 'reconciliation' | 'provider_auth',
+      reason: string,
+    ) {
+      db.transaction(() => {
+        db.prepare('UPDATE ai_budget SET blocked = ? WHERE id = 1').run(block)
+        audit.run(campaignId, operationId, 'blocked', reason, clock())
+      }).immediate()
     },
 
     releaseUnused(turn: FundedWork) {
@@ -849,39 +1042,46 @@ export function createFinance(db: Database, clock: () => number) {
       actual: bigint,
       evidence: string,
     ) {
-      db.transaction(() => {
-        const now = clock()
-        reap()
-        const row = operation.get(campaignId, operationId)
-        if (
-          !row ||
-          !['unknown', 'unpriced'].includes(row.billing_state) ||
-          actual < 0n
-        )
-          throw new StorageError('conflict')
-        const state = actual === 0n ? 'not_charged' : 'settled'
-        db.prepare(
-          `
+      try {
+        db.transaction(() => {
+          const now = clock()
+          reap()
+          const row = operation.get(campaignId, operationId)
+          if (
+            !row ||
+            !['unknown', 'unpriced'].includes(row.billing_state) ||
+            actual < 0n
+          )
+            throw new StorageError('conflict')
+          const state = actual === 0n ? 'not_charged' : 'settled'
+          db.prepare(
+            `
           UPDATE usage_records SET actual_nano = ?, billing_state = ?, slot_held = 0, completed_at = ?
           WHERE campaign_id = ? AND operation_id = ?
         `,
-        ).run(actual, state, now, campaignId, operationId)
-        audit.run(
-          campaignId,
-          operationId,
-          'reconciled',
-          JSON.stringify({
-            before: row.billing_state,
-            amount: actual.toString(),
-            evidence,
-          }),
-          now,
-        )
-        if (actual > row.reserved_nano)
-          db.prepare(
-            "UPDATE ai_budget SET blocked = 'reconciliation' WHERE id = 1",
-          ).run()
-      }).immediate()
+          ).run(actual, state, now, campaignId, operationId)
+          audit.run(
+            campaignId,
+            operationId,
+            'reconciled',
+            JSON.stringify({
+              before: row.billing_state,
+              amount: actual.toString(),
+              evidence,
+            }),
+            now,
+          )
+          closeException(campaignId, operationId, now)
+          if (actual > row.reserved_nano)
+            db.prepare(
+              "UPDATE ai_budget SET blocked = 'reconciliation' WHERE id = 1",
+            ).run()
+        }).immediate()
+      } catch (error) {
+        if (error instanceof StorageError && error.code === 'conflict')
+          flagManualConflict(campaignId, operationId)
+        throw error
+      }
     },
 
     unblock(evidence: string) {
@@ -895,6 +1095,8 @@ export function createFinance(db: Database, clock: () => number) {
       return db.transaction(() => {
         const sum = totals(campaign)
         const global = campaign ? totals() : sum
+        const gate = admission(global)
+        const exception = gameRecovery ? activeException.get() : undefined
         const limit = campaign ? policy?.campaign : policy?.application
         const current = recordPolicy.get()
         let blocked: NarrativeUsage['blocked'] = null
@@ -904,8 +1106,10 @@ export function createFinance(db: Database, clock: () => number) {
           else if (current?.blocked) blocked = 'reconciliation'
           else if (current && current.retry_after > clock())
             blocked = 'cooldown'
-          else if (global.slots >= BigInt(policy.concurrency))
+          else if (gate.slots >= BigInt(policy.concurrency))
             blocked = 'concurrency'
+          else if (gameRecovery && gate.unknown_count > 0n)
+            blocked = 'reconciliation'
           else if (
             (limit !== undefined &&
               sum.confirmed + sum.reserved + sum.uncertain >= limit) ||
@@ -919,6 +1123,10 @@ export function createFinance(db: Database, clock: () => number) {
           reservedNano: sum.reserved.toString(),
           unknownNano: sum.uncertain.toString(),
           unknownCount: Number(sum.unknown_count),
+          ...(exception &&
+            (!campaign || campaign === exception.campaign_id) && {
+              acceptedUnknownCount: 1,
+            }),
           limitNano: limit?.toString() ?? null,
           blocked,
         }

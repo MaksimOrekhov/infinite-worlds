@@ -342,7 +342,14 @@ export const campaignCreationDiagnosticSchema = z.strictObject({
 export const campaignCreationStatusSchema = z.discriminatedUnion('status', [
   z.strictObject({
     status: z.literal('pending'),
-    stage: z.enum(['generating', 'opening']),
+    stage: z.enum([
+      'generating',
+      'queued',
+      'in_progress',
+      'recovering',
+      'validating',
+      'opening',
+    ]),
   }),
   z.strictObject({ status: z.literal('ready'), campaignId: id }),
   z.strictObject({
@@ -350,7 +357,13 @@ export const campaignCreationStatusSchema = z.discriminatedUnion('status', [
     error: campaignErrorSchema,
     diagnostic: campaignCreationDiagnosticSchema.optional(),
     recovery: z
-      .enum(['resume_opening', 'resubmit', 'reconcile', 'unavailable'])
+      .enum([
+        'resume_opening',
+        'resubmit',
+        'recover_background',
+        'reconcile',
+        'unavailable',
+      ])
       .optional(),
   }),
 ])
@@ -402,6 +415,7 @@ export const narrativeUsageSchema = z.strictObject({
   reservedNano: z.string().regex(/^[0-9]+$/u),
   unknownNano: z.string().regex(/^[0-9]+$/u),
   unknownCount: z.int().nonnegative(),
+  acceptedUnknownCount: z.int().min(0).max(1).optional(),
   limitNano: z
     .string()
     .regex(/^[0-9]+$/u)

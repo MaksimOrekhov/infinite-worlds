@@ -31,6 +31,7 @@ import {
 import { openMigratedDatabase, resolveDatabasePath } from './database.ts'
 import { StorageError, storageOperation } from './errors.ts'
 import { createFinance } from './finance.ts'
+import { createBackgroundGenerations } from './background-generation.ts'
 import { createCampaignJobs } from './campaign-jobs.ts'
 import {
   campaignDefinitionSchema,
@@ -142,14 +143,17 @@ function liveTurn(attempt: TurnAttempt, now: number) {
 export function openCampaignStorage(
   path = resolveDatabasePath(),
   clock: () => number = Date.now,
+  gameRecovery = false,
 ) {
   const sqlite = storageOperation(() => openMigratedDatabase(path))
   const db = drizzle(sqlite)
-  const jobs = createCampaignJobs(sqlite, clock)
+  const finance = createFinance(sqlite, clock, gameRecovery)
+  const jobs = createCampaignJobs(sqlite, clock, finance.hasBlockingUnknown)
 
   return {
-    finance: createFinance(sqlite, clock),
+    finance,
     jobs,
+    background: createBackgroundGenerations(sqlite, clock, finance, jobs),
     close() {
       sqlite.close()
     },

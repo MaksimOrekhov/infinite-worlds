@@ -506,3 +506,58 @@ export const aiFinanceAudit = sqliteTable('ai_finance_audit', {
   detail: text('detail'),
   createdAt: integer('created_at').notNull(),
 })
+
+export const backgroundGenerations = sqliteTable(
+  'background_generations',
+  {
+    jobId: text('job_id')
+      .primaryKey()
+      .references(() => campaignJobs.id),
+    campaignId: text('campaign_id').notNull(),
+    operationId: text('operation_id').notNull(),
+    fence: integer('fence').notNull().default(1),
+    state: text('state', {
+      enum: ['sending', 'polling', 'paused', 'staged', 'done', 'failed'],
+    }).notNull(),
+    responseId: text('response_id').unique(),
+    requestId: text('request_id'),
+    remoteStatus: text('remote_status'),
+    deadlineAt: integer('deadline_at').notNull(),
+    recoverUntil: integer('recover_until').notNull(),
+    nextPollAt: integer('next_poll_at').notNull(),
+    autoPolls: integer('auto_polls').notNull().default(0),
+    manualPolls: integer('manual_polls').notNull().default(0),
+    candidate: text('candidate_json', { mode: 'json' }),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.campaignId, t.operationId],
+      foreignColumns: [usageRecords.campaignId, usageRecords.operationId],
+    }),
+    check(
+      'background_generation_limits',
+      sql`${t.fence} > 0 AND ${t.autoPolls} BETWEEN 0 AND 50 AND ${t.manualPolls} BETWEEN 0 AND 8`,
+    ),
+  ],
+)
+
+export const billingExceptions = sqliteTable(
+  'billing_exceptions',
+  {
+    campaignId: text('campaign_id').notNull(),
+    operationId: text('operation_id').notNull(),
+    reservedNano: integer('reserved_nano').notNull(),
+    acceptedAt: integer('accepted_at').notNull(),
+    resolvedAt: integer('resolved_at'),
+  },
+  (t) => [
+    primaryKey({ columns: [t.campaignId, t.operationId] }),
+    foreignKey({
+      columns: [t.campaignId, t.operationId],
+      foreignColumns: [usageRecords.campaignId, usageRecords.operationId],
+    }),
+    uniqueIndex('billing_one_active_exception')
+      .on(sql`(1)`)
+      .where(sql`${t.resolvedAt} IS NULL`),
+  ],
+)

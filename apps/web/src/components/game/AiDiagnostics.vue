@@ -112,6 +112,10 @@ function usd(value: string) {
           </div>
         </template>
       </dl>
+      <p v-if="usage?.all.acceptedUnknownCount">
+        Владелец разрешил продолжить работу с одним неизвестным начислением. Его
+        полный резерв учитывается в бюджете.
+      </p>
       <p v-if="unavailable">Сведения о бюджете недоступны.</p>
       <p v-else-if="!usage">Загружаем сведения о бюджете…</p>
       <p

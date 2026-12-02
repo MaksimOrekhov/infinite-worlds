@@ -86,7 +86,7 @@ export function registerCampaignRoutes(
 ) {
   let storage: ReturnType<typeof openCampaignStorage> | undefined
   const getStorage = () =>
-    (storage ??= openCampaignStorage(options.databasePath, options.clock))
+    (storage ??= openCampaignStorage(options.databasePath, options.clock, true))
   const director = createNarrativeDirector(getStorage, options)
   const service = createTurnService(getStorage, {
     ...options,
@@ -106,6 +106,7 @@ export function registerCampaignRoutes(
         if (!(error instanceof GameError && error.code === 'budget_exceeded'))
           throw error
       }
+      creation.startRecovery()
     })
   app.addHook('preClose', async () => {
     for (const close of connections) close()
@@ -177,6 +178,22 @@ export function registerCampaignRoutes(
       )
       return reply.code(result.status === 'pending' ? 202 : 200).send(result)
     })
+
+    api.post(
+      '/api/campaign-creations/:idempotencyKey/recover',
+      async (request, reply) => {
+        const { campaignId: key } = campaignIdParamsSchema.parse({
+          campaignId: (request.params as { idempotencyKey?: string })
+            .idempotencyKey,
+        })
+        const result = creation.recover(key)
+        return result
+          ? reply
+              .code(result.status === 'pending' ? 202 : 200)
+              .send(campaignCreationStatusSchema.parse(result))
+          : reply.code(404).send(safeError('campaign_missing'))
+      },
+    )
 
     api.get(
       '/api/campaign-creations/:idempotencyKey',

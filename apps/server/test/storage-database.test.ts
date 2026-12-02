@@ -18,6 +18,9 @@ import { afterEach, beforeEach, expect, it } from 'vitest'
 import { buildApp } from '../src/app.ts'
 import { openCampaignStorage } from '../src/storage/campaign-storage.ts'
 import { backupDatabase, migrateDatabase } from '../src/storage/database.ts'
+import { runFinanceCli } from '../src/storage/finance-cli.ts'
+import { loadAiConfig } from '../src/ai/config.ts'
+import { creatorEnvironment } from './creation-transport.ts'
 import { campaignFixture } from './campaign-fixture.ts'
 
 const migrations = fileURLToPath(new URL('../drizzle/', import.meta.url))
@@ -345,6 +348,8 @@ it('upgrades a version-0000 save with a committed action and never invents histo
     const newConstraintNames = [
       'ai_finance_audit_no_delete',
       'ai_finance_audit_no_update',
+      'background_generations_response_id_unique',
+      'billing_one_active_exception',
       'campaign_jobs_campaign_id_id_unique',
       'campaign_jobs_trigger',
       'usage_attempt_operation',
@@ -614,5 +619,98 @@ it('recovers committed data and expires a reservation after a writer process is 
     ).toMatchObject({ status: 'reserved', attempt: { attemptNo: 2 } })
   } finally {
     recovered.close()
+  }
+})
+
+it('preserves a version-0005 unknown generator charge and its slot during migration', async () => {
+  await migrateDatabase(databasePath, legacyMigrationsThrough(6))
+  const job = randomUUID()
+  const campaign = randomUUID()
+  const operation = randomUUID()
+  const usage = new Database(databasePath)
+  try {
+    usage
+      .prepare(
+        `INSERT INTO campaign_jobs (id, campaign_id, kind, input_json, request_hash, status, attempt_no, created_at)
+      VALUES (?, ?, 'creation', '{}', 'digest', 'failed', 1, 1000)`,
+      )
+      .run(job, campaign)
+    usage
+      .prepare(
+        `INSERT INTO usage_records (id, campaign_id, job_id, attempt_no, operation_id, provider, model,
+      status, created_at, operation, owner, billing_state, tariff_version, reserved_nano, input_upper,
+      output_limit, sent_at, slot_held, provider_request_id)
+      VALUES (?, ?, ?, 1, ?, 'openai', 'gpt-6.2-sol', 'unknown', 1000, 'generate', ?, 'unknown',
+      'openai-standard-2026-12-02', 94617500, 5079, 8192, 1001, 1, 'req_legacy')`,
+      )
+      .run(randomUUID(), campaign, job, operation, randomUUID())
+  } finally {
+    usage.close()
+  }
+  const backup = await migrateDatabase(databasePath)
+  const previous = new Database(backup!, { readonly: true })
+  const migrated = new Database(databasePath, { readonly: true })
+  try {
+    expect(migrated.prepare('SELECT * FROM usage_records').all()).toEqual(
+      previous.prepare('SELECT * FROM usage_records').all(),
+    )
+    expect(migrated.prepare('SELECT * FROM billing_exceptions').all()).toEqual(
+      [],
+    )
+    expect(
+      migrated.prepare('SELECT * FROM background_generations').all(),
+    ).toEqual([])
+    expect(migrated.pragma('foreign_key_check')).toEqual([])
+  } finally {
+    previous.close()
+    migrated.close()
+  }
+  const copy = join(folder, 'recovery-copy.sqlite')
+  await backupDatabase(databasePath, copy)
+  const storage = openCampaignStorage(copy)
+  try {
+    const config = loadAiConfig(creatorEnvironment)
+    if (config.mode !== 'openai') throw new Error('Expected offline settings')
+    storage.finance.configure(config.budget)
+  } finally {
+    storage.close()
+  }
+  const lines: string[] = []
+  const print = (line: string) => lines.push(line)
+  const args = [
+    'allow-unknown',
+    operation,
+    '--expect-reserve-nanousd',
+    '94617500',
+    '--evidence',
+    'Offline migration verification',
+  ]
+  expect(() => runFinanceCli(args, print, copy)).toThrow('explicit acceptance')
+  runFinanceCli([...args, '--accept-remote-inflight-risk'], print, copy)
+  runFinanceCli([...args, '--accept-remote-inflight-risk'], print, copy)
+  expect(lines.map((line) => JSON.parse(line).accepted)).toEqual([true, false])
+  const reopened = new Database(copy, { readonly: true })
+  try {
+    expect(
+      reopened
+        .prepare(
+          'SELECT billing_state, actual_nano, reserved_nano, slot_held FROM usage_records',
+        )
+        .get(),
+    ).toEqual({
+      billing_state: 'unknown',
+      actual_nano: null,
+      reserved_nano: 94617500,
+      slot_held: 1,
+    })
+    expect(
+      reopened
+        .prepare(
+          "SELECT COUNT(*) AS n FROM ai_finance_audit WHERE event = 'manual_billing_allowed'",
+        )
+        .get(),
+    ).toEqual({ n: 1 })
+  } finally {
+    reopened.close()
   }
 })
