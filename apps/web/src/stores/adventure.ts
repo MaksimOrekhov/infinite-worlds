@@ -1,5 +1,7 @@
 import {
   turnRequestSchema,
+  type NarrativeSettings,
+  type TurnProgress,
   type ClientCampaignView,
   type ClientScene,
   type ClientTurnStatus,
@@ -7,7 +9,12 @@ import {
 } from '@infinite-worlds/contracts'
 import { defineStore } from 'pinia'
 import { computed, ref, shallowRef } from 'vue'
-import { campaignApi, describeError, RequestError } from '../api/campaigns'
+import {
+  campaignApi,
+  describeError,
+  narrativeApi,
+  RequestError,
+} from '../api/campaigns'
 
 const recoveryPrefix = 'infinite-worlds.turn.v1:'
 const draftPrefix = 'infinite-worlds.draft.v1:'
@@ -56,6 +63,8 @@ export function lastCampaignId() {
 
 export const useAdventure = defineStore('adventure', () => {
   const view = shallowRef<ClientCampaignView>()
+  const settings = shallowRef<NarrativeSettings>()
+  const progress = shallowRef<TurnProgress>()
   const recent = shallowRef<ClientScene>()
   const phase = ref<Phase>('idle')
   const notice = ref('')
@@ -271,16 +280,43 @@ export const useAdventure = defineStore('adventure', () => {
 
   async function poll(session: Session, request: TurnRequest, animate = false) {
     phase.value = 'pending'
-    for (const delay of [350, 600, 900, 1200, 1800, 2200, 2800, 3200, 4000]) {
-      await wait(delay, session.abort.signal)
-      if (!isCurrent(session)) return
-      const result = await findStatus(session, request)
-      if (!isCurrent(session)) return
-      if (!result) throw new RequestError(null)
-      if (result.status !== 'pending') {
-        await outcome(session, request, result, animate)
-        return
+    const delays = [350, 600, 900, 1200, 1800, 2200, 2800, 3200, 4000]
+    const openAi = settings.value?.mode === 'openai'
+    const stop = openAi
+      ? narrativeApi.progress(session.id, request.idempotencyKey, (event) => {
+          if (!isCurrent(session)) return
+          const previous = progress.value
+          if (
+            !previous ||
+            event.attempt > previous.attempt ||
+            (event.attempt === previous.attempt &&
+              event.sequence > previous.sequence)
+          )
+            progress.value = event
+        })
+      : undefined
+    progress.value = undefined
+    function cleanup() {
+      stop?.()
+      session.abort.signal.removeEventListener('abort', cleanup)
+    }
+    session.abort.signal.addEventListener('abort', cleanup, { once: true })
+    try {
+      if (openAi) delays.push(...Array<number>(16).fill(3000))
+      for (const delay of delays) {
+        await wait(delay, session.abort.signal)
+        if (!isCurrent(session)) return
+        const result = await findStatus(session, request)
+        if (!isCurrent(session)) return
+        if (!result) throw new RequestError(null)
+        if (result.status !== 'pending') {
+          await outcome(session, request, result, animate)
+          return
+        }
       }
+    } finally {
+      cleanup()
+      if (isCurrent(session)) progress.value = undefined
     }
   }
 
@@ -349,6 +385,11 @@ export const useAdventure = defineStore('adventure', () => {
         'turn_limit',
         'version_conflict',
         'key_conflict',
+        'input_limit',
+        'input_unverified',
+        'attempt_limit',
+        'provider_auth',
+        'provider_refused',
       ].includes(problem.code)
     )
   }
@@ -383,7 +424,17 @@ export const useAdventure = defineStore('adventure', () => {
       result = await findStatus(session, request)
       if (!isCurrent(session)) return
       if (!result) {
-        retain(session, request, failure)
+        if (
+          failure instanceof RequestError &&
+          failure.problem &&
+          ['budget_exceeded', 'provider_busy'].includes(failure.problem.code)
+        ) {
+          await finishRejection(session, {
+            request,
+            state: 'rejected',
+            message: describeError(failure),
+          })
+        } else retain(session, request, failure)
         return
       }
     }
@@ -398,6 +449,8 @@ export const useAdventure = defineStore('adventure', () => {
     records.value = []
     phase.value = 'idle'
     view.value = undefined
+    settings.value = undefined
+    progress.value = undefined
     recent.value = undefined
     notice.value = ''
   }
@@ -416,7 +469,15 @@ export const useAdventure = defineStore('adventure', () => {
       persistent.value = false
     }
     try {
-      await synchronize(session)
+      await Promise.all([
+        synchronize(session),
+        narrativeApi
+          .settings(session.abort.signal)
+          .then((value) => {
+            if (isCurrent(session)) settings.value = value
+          })
+          .catch(() => undefined),
+      ])
       if (!isCurrent(session)) return
       if (view.value?.status === 'active')
         storeValue('localStorage', lastCampaignKey, id)
@@ -547,6 +608,8 @@ export const useAdventure = defineStore('adventure', () => {
 
   return {
     view,
+    settings,
+    progress,
     recent,
     phase,
     busy,

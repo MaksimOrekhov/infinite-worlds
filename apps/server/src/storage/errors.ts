@@ -1,4 +1,5 @@
 import { ZodError } from 'zod'
+import { GameError } from '../game/game-error.ts'
 
 type StorageErrorCode =
   | 'invalid_input'
@@ -26,7 +27,7 @@ export function storageOperation<T>(action: () => T): T {
   try {
     return action()
   } catch (error) {
-    if (error instanceof StorageError) {
+    if (error instanceof StorageError || error instanceof GameError) {
       throw error
     }
     if (error instanceof ZodError) {

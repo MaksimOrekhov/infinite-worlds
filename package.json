@@ -15,7 +15,9 @@
     "build": "pnpm -r run build",
     "test:smoke": "pnpm --filter @infinite-worlds/contracts build && playwright test",
     "db:migrate": "pnpm --filter @infinite-worlds/server db:migrate",
-    "db:backup": "pnpm --filter @infinite-worlds/server db:backup"
+    "db:backup": "pnpm --filter @infinite-worlds/server db:backup",
+    "ai:benchmark": "pnpm --filter @infinite-worlds/contracts build && node --env-file-if-exists=.env apps/server/src/ai/benchmark.ts",
+    "ai:ledger": "pnpm --filter @infinite-worlds/contracts build && node --env-file-if-exists=.env apps/server/src/storage/finance-cli.ts"
   },
   "devDependencies": {
     "@playwright/test": "1.65.1",

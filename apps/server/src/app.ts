@@ -1,5 +1,6 @@
 import Fastify from 'fastify'
 import { z } from 'zod'
+import { loadAiConfig } from './ai/config.ts'
 import {
   type CampaignRoutesOptions,
   registerCampaignRoutes,
@@ -21,7 +22,11 @@ export function buildApp(
   const app = Fastify({ logger: { level } })
 
   app.get('/api/health', async () => ({ status: 'ok' }))
-  registerCampaignRoutes(app, options)
+  const ai = loadAiConfig(environment)
+  registerCampaignRoutes(app, {
+    ...options,
+    openAi: ai.mode === 'openai' ? ai : undefined,
+  })
 
   return app
 }

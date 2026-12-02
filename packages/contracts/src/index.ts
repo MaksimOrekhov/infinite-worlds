@@ -233,6 +233,18 @@ export const turnFailurePolicy = {
     retryable: true,
     httpStatus: 503,
   },
+  budget_exceeded: { reason: 'temporary', retryable: true, httpStatus: 409 },
+  provider_busy: { reason: 'temporary', retryable: true, httpStatus: 429 },
+  provider_auth: { reason: 'rejected', retryable: false, httpStatus: 503 },
+  provider_refused: { reason: 'rejected', retryable: false, httpStatus: 422 },
+  provider_incomplete: {
+    reason: 'temporary',
+    retryable: true,
+    httpStatus: 502,
+  },
+  attempt_limit: { reason: 'rejected', retryable: false, httpStatus: 409 },
+  input_limit: { reason: 'rejected', retryable: false, httpStatus: 422 },
+  input_unverified: { reason: 'rejected', retryable: false, httpStatus: 503 },
   interrupted: { reason: 'interrupted', retryable: true, httpStatus: 503 },
 } as const
 
@@ -297,3 +309,51 @@ export type ClientScene = z.infer<typeof clientSceneSchema>
 export type ClientTurnStatus = z.infer<typeof clientTurnStatusSchema>
 export type PublicArtifact = z.infer<typeof publicArtifactSchema>
 export type CampaignCard = z.infer<typeof campaignCard>
+
+export const turnProgressSchema = z.strictObject({
+  attempt: z.int().positive(),
+  sequence: z.int().nonnegative(),
+  stage: z.enum([
+    'processing',
+    'interpreting',
+    'checking',
+    'simulating',
+    'narrating',
+    'validating',
+    'saving',
+    'finished',
+  ]),
+})
+export type TurnProgress = z.infer<typeof turnProgressSchema>
+
+const aiProfile = z.strictObject({ model: z.string(), effort: z.string() })
+export const narrativeSettingsSchema = z.discriminatedUnion('mode', [
+  z.strictObject({ mode: z.literal('mock') }),
+  z.strictObject({
+    mode: z.literal('openai'),
+    interpret: aiProfile,
+    narrate: aiProfile,
+  }),
+])
+export type NarrativeSettings = z.infer<typeof narrativeSettingsSchema>
+export const narrativeUsageSchema = z.strictObject({
+  confirmedNano: z.string().regex(/^[0-9]+$/u),
+  reservedNano: z.string().regex(/^[0-9]+$/u),
+  unknownNano: z.string().regex(/^[0-9]+$/u),
+  unknownCount: z.int().nonnegative(),
+  limitNano: z
+    .string()
+    .regex(/^[0-9]+$/u)
+    .nullable(),
+  blocked: z
+    .enum([
+      'budget',
+      'concurrency',
+      'cooldown',
+      'reconciliation',
+      'policy',
+      'input_unverified',
+    ])
+    .nullable(),
+})
+export type NarrativeUsage = z.infer<typeof narrativeUsageSchema>

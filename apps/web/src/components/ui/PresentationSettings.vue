@@ -131,6 +131,7 @@ const chosenTheme = computed({
         </select>
       </label>
     </div>
+    <slot name="diagnostics" />
     <p
       v-if="!preferences.persistent"
       class="availability-note"

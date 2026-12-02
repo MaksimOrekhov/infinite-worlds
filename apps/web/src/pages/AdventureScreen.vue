@@ -13,6 +13,7 @@ import {
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import ArchiveDocument from '../components/ArchiveDocument.vue'
+import AiDiagnostics from '../components/game/AiDiagnostics.vue'
 import CampaignJournal from '../components/game/CampaignJournal.vue'
 import MockCommandHelp from '../components/game/MockCommandHelp.vue'
 import TurnFeedback from '../components/game/TurnFeedback.vue'
@@ -49,6 +50,10 @@ const canAct = computed(
     adventure.view?.status === 'active' &&
     !adventure.busy &&
     !adventure.recoveryState,
+)
+const showMockHelp = computed(
+  () =>
+    adventure.view?.status === 'active' && adventure.settings?.mode === 'mock',
 )
 const draftInput = ref<HTMLTextAreaElement>()
 const compactViewport = window.matchMedia('(max-width: 56rem)')
@@ -229,6 +234,13 @@ function choose(choiceId: string) {
               />
               Настройки
             </button>
+            <template #diagnostics>
+              <AiDiagnostics
+                v-if="adventure.settings"
+                :settings="adventure.settings"
+                :campaign-id="campaignId"
+              />
+            </template>
           </PresentationSettings>
         </div>
       </nav>
@@ -364,10 +376,11 @@ function choose(choiceId: string) {
           :phase="adventure.phase"
           :recovery="adventure.recoveryState"
           :error="adventure.error"
+          :progress="adventure.progress"
           @retry="adventure.retry"
           @edit="editFailed"
         />
-        <MockCommandHelp v-if="adventure.view.status === 'active'" />
+        <MockCommandHelp v-if="showMockHelp" />
         <p
           v-if="!adventure.persistent"
           class="action-feedback"

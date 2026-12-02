@@ -20,7 +20,7 @@ const narrationDraft = z.strictObject({
     .max(12),
 })
 
-type NarrationInput = {
+export type NarrationInput = {
   outcomes: {
     id: string
     required: boolean
@@ -29,8 +29,9 @@ type NarrationInput = {
 }
 type BlockReference =
   { type: 'dialogue'; npcId: string } | { type: 'clue'; factId: string }
-type NarrationPlan = {
+export type NarrationPlan = {
   outcomes: (NarrationInput['outcomes'][number] & {
+    kind: Exclude<Outcome, { visibility: 'private' }>['kind']
     reference?: BlockReference
   })[]
 }
@@ -81,6 +82,7 @@ export function narrationInput(outcomes: readonly Outcome[]): NarrationPlan {
       return [
         {
           id: outcome.id,
+          kind: outcome.kind,
           required: outcome.visibility === 'required',
           templates: [{ id: stableId(outcome.id, 'standard'), text: wording }],
           reference,
@@ -155,6 +157,53 @@ export function narrationBlocks(
   const requiredBlocks = assemble(false)
   if (requiredBlocks.length > capacity) throw new GameError('turn_limit')
   return requiredBlocks
+}
+
+// Mechanically decisive lines keep the deterministic wording. Other
+// descriptions and dialogue can use original text anchored to a public outcome.
+const canonicalKinds = new Set([
+  'blocked',
+  'skipped',
+  'assigned',
+  'completed',
+  'assignmentFailed',
+  'clue',
+  'resolved',
+  'moved',
+  'observed',
+  'departed',
+  'arrived',
+  'npcDied',
+])
+
+export function creativeNarrationBlocks(
+  plan: NarrationPlan,
+  draft: { lines: { outcomeId: string; text: string }[] },
+  reservedBlocks: number,
+  hiddenPhrases: readonly string[] = [],
+) {
+  let index = -1
+  const lines = draft.lines.flatMap(({ outcomeId, text }) => {
+    const next = plan.outcomes.findIndex(({ id }) => id === outcomeId)
+    if (next <= index) throw new GameError('invalid_provider_response')
+    index = next
+    const outcome = plan.outcomes[next]
+    const reference = outcome.templates[0]
+    const normalized = normalize(text)
+    const unsafe =
+      hiddenPhrases.some((phrase) => normalized.includes(normalize(phrase))) ||
+      /[<>]|(?:https?:\/\/|www\.|javascript:|data:)|[\p{Cc}&&[^\n\t]]/iv.test(
+        text,
+      ) ||
+      /(?:секретн(?:ая|ый|ое)|тайн(?:ая|ый|ое)|разгадк|убил|убит|погиб|воскрес|наш[её]л|обнаружил|получил|добыл|выдал|удалось|успешн|откры[лт]|заверш[ие]|провал|не выполн)/iu.test(
+        text,
+      )
+    if (!canonicalKinds.has(outcome.kind) && !unsafe)
+      outcome.templates = [{ ...reference, text }]
+    if (unsafe && !outcome.required) return []
+    return [{ outcomeId, templateId: reference.id }]
+  })
+  return narrationBlocks(plan, { lines }, reservedBlocks)
 }
 
 function normalize(text: string) {

@@ -247,12 +247,27 @@ it('upgrades a version-0000 save with a committed action and never invents histo
         .all(),
     ).toEqual([null, null])
     expect(upgraded.pragma('foreign_key_check')).toEqual([])
+    const newConstraintNames = [
+      'ai_finance_audit_no_delete',
+      'ai_finance_audit_no_update',
+      'usage_attempt_operation',
+      'usage_billing_state',
+      'usage_campaign_turn',
+    ]
+    const upgradedConstraints = upgraded
+      .prepare<[], { name: string; sql: string }>(
+        "SELECT name, sql FROM sqlite_schema WHERE type IN ('trigger', 'index') AND sql IS NOT NULL AND tbl_name <> 'scheduled_events' ORDER BY name",
+      )
+      .all()
     expect(
-      upgraded
-        .prepare(
-          "SELECT name, sql FROM sqlite_schema WHERE type IN ('trigger', 'index') AND sql IS NOT NULL AND tbl_name <> 'scheduled_events' ORDER BY name",
-        )
-        .all(),
+      upgradedConstraints
+        .filter(({ name }) => newConstraintNames.includes(name))
+        .map(({ name }) => name),
+    ).toEqual(newConstraintNames)
+    expect(
+      upgradedConstraints.filter(
+        ({ name }) => !newConstraintNames.includes(name),
+      ),
     ).toEqual(constraintsBefore)
   } finally {
     previous.close()

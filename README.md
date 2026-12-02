@@ -76,6 +76,7 @@ pnpm test:smoke
 
 - [Исходный утверждённый контекст](docs/PROJECT_CONTEXT.md)
 - [Продуктовое видение и 55 пунктов геймдизайна](docs/VISION.md)
+- [OpenAI, локальный бюджет и benchmark](docs/OPENAI_PROVIDER.md)
 - [Архитектурные решения](docs/ARCHITECTURE.md)
 - [Хранилище кампаний и обслуживание SQLite](docs/STORAGE.md)
 - [Игровой цикл, HTTP API и тестовые кампании](docs/GAME_LOOP.md)

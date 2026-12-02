@@ -12,7 +12,12 @@ const testDirectory =
     : undefined
 const databasePath = testDirectory && join(testDirectory, 'world.sqlite')
 if (databasePath) await migrateDatabase(databasePath)
-const api = buildApp(process.env, { databasePath })
+const api = buildApp(
+  testDirectory
+    ? { ...process.env, IW_NARRATIVE_PROVIDER: 'mock' }
+    : process.env,
+  { databasePath },
+)
 const web = await createServer({
   root: fileURLToPath(new URL('../apps/web/', import.meta.url)),
   server: {

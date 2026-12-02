@@ -9,7 +9,7 @@ import {
   type TurnRequest,
   type TurnStatus,
 } from '@infinite-worlds/contracts'
-import { and, eq, gt, lte, max } from 'drizzle-orm'
+import { and, eq, gt, isNull, lte, max } from 'drizzle-orm'
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3'
 import { z } from 'zod'
 import { applyChange } from './changes.ts'
@@ -28,6 +28,7 @@ import {
 } from './contracts.ts'
 import { openMigratedDatabase, resolveDatabasePath } from './database.ts'
 import { StorageError, storageOperation } from './errors.ts'
+import { createFinance } from './finance.ts'
 import { loadScene, projectScene, readPublicCampaign } from './projection.ts'
 import {
   readCampaignList,
@@ -134,6 +135,7 @@ export function openCampaignStorage(
   const db = drizzle(sqlite)
 
   return {
+    finance: createFinance(sqlite, clock),
     close() {
       sqlite.close()
     },
@@ -259,6 +261,31 @@ export function openCampaignStorage(
       )
     },
 
+    loadTurnProgress(rawId: string, rawKey: string) {
+      return storageOperation(() => {
+        const turn = db
+          .select({
+            attempt: turns.attemptNo,
+            status: turns.status,
+            lease: turns.leaseUntil,
+          })
+          .from(turns)
+          .where(
+            and(
+              eq(turns.campaignId, idSchema.parse(rawId)),
+              eq(turns.idempotencyKey, idSchema.parse(rawKey)),
+            ),
+          )
+          .get()
+        return (
+          turn && {
+            attempt: turn.attempt,
+            pending: turn.status === 'pending' && (turn.lease ?? 0) > clock(),
+          }
+        )
+      })
+    },
+
     loadTurnStatus(id: string, rawKey: string): TurnStatus | null {
       return storageOperation(() =>
         db.transaction((tx) => {
@@ -287,12 +314,13 @@ export function openCampaignStorage(
               : { status: 'pending' }
           }
           if (turn.failureCode) {
+            const detail = turn.aiFailureDetail ?? turn.failureDetail
             const code =
-              turn.failureDetail === null
+              detail === null
                 ? turn.failureCode === 'rejected'
                   ? 'action_rejected'
                   : turn.failureCode
-                : turnFailureCodeSchema.parse(turn.failureDetail)
+                : turnFailureCodeSchema.parse(detail)
             return failedTurn(code)
           }
           throw new StorageError('unavailable')
@@ -424,6 +452,7 @@ export function openCampaignStorage(
                 leaseUntil: null,
                 failureCode: 'interrupted',
                 failureDetail: null,
+                aiFailureDetail: null,
                 updatedAt: now,
               })
               .where(
@@ -440,6 +469,7 @@ export function openCampaignStorage(
       id: string,
       rawRequest: TurnRequest,
       leaseMs: number,
+      authorize?: (attempt: TurnAttempt) => void,
     ): Reservation {
       return storageOperation(() => {
         const campaignId = idSchema.parse(id)
@@ -470,6 +500,7 @@ export function openCampaignStorage(
                 leaseUntil: null,
                 failureCode: 'interrupted',
                 failureDetail: null,
+                aiFailureDetail: null,
                 updatedAt: now,
               })
               .where(
@@ -508,12 +539,15 @@ export function openCampaignStorage(
                 return { status: 'pending' }
               }
               if (existing.failureCode === 'rejected') {
-                return existing.failureDetail === null
+                return (existing.aiFailureDetail ?? existing.failureDetail) ===
+                  null
                   ? { status: 'failed', reason: 'rejected' }
                   : {
                       status: 'failed',
                       reason: 'rejected',
-                      code: turnFailureCodeSchema.parse(existing.failureDetail),
+                      code: turnFailureCodeSchema.parse(
+                        existing.aiFailureDetail ?? existing.failureDetail,
+                      ),
                     }
               }
             }
@@ -542,6 +576,7 @@ export function openCampaignStorage(
               updatedAt: now,
               failureCode: null,
               failureDetail: null,
+              aiFailureDetail: null,
             }
             if (existing) {
               tx.update(turns)
@@ -563,11 +598,40 @@ export function openCampaignStorage(
                 })
                 .run()
             }
+            authorize?.(attempt)
             return { status: 'reserved', attempt, leaseUntil }
           },
           { behavior: 'immediate' },
         )
       })
+    },
+
+    renewTurn(attempt: TurnAttempt, leaseMs: number, deadline: number) {
+      return storageOperation(() =>
+        db.transaction(
+          (tx) => {
+            const now = clock()
+            const leaseUntil = Math.min(now + leaseMs, deadline)
+            if (leaseUntil <= now) throw new StorageError('attempt_inactive')
+            const world = tx
+              .select({ version: campaigns.worldVersion })
+              .from(campaigns)
+              .where(eq(campaigns.id, attempt.campaignId))
+              .get()
+            if (world?.version !== attempt.expectedVersion)
+              throw new StorageError('attempt_inactive')
+            const updated = tx
+              .update(turns)
+              .set({ leaseUntil, updatedAt: now })
+              .where(liveTurn(attempt, now))
+              .run()
+            if (updated.changes !== 1)
+              throw new StorageError('attempt_inactive')
+            return leaseUntil
+          },
+          { behavior: 'immediate' },
+        ),
+      )
     },
 
     commitTurn(rawAttempt: TurnAttempt, input: TurnCommit, deadline?: number) {
@@ -694,6 +758,17 @@ export function openCampaignStorage(
         const attempt = turnAttemptSchema.parse(rawAttempt)
         const failureDetail =
           code === 'rejected' ? null : turnFailureCodeSchema.parse(code)
+        const legacyDetail =
+          failureDetail &&
+          [
+            'action_rejected',
+            'unsupported_campaign',
+            'turn_limit',
+            'invalid_provider_response',
+            'temporary',
+            'storage_unavailable',
+            'interrupted',
+          ].includes(failureDetail)
         const failureCode =
           failureDetail === null
             ? failureCodeSchema.parse(code)
@@ -715,7 +790,8 @@ export function openCampaignStorage(
                 status: 'failed',
                 leaseUntil: null,
                 failureCode,
-                failureDetail,
+                failureDetail: legacyDetail ? failureDetail : null,
+                aiFailureDetail: legacyDetail ? null : failureDetail,
                 updatedAt: now,
               })
               .where(liveTurn(attempt, now))
@@ -730,35 +806,67 @@ export function openCampaignStorage(
     },
 
     recordUsage(input: UsageReport) {
-      return storageOperation(() => {
-        const report = usageReportSchema.parse(input)
-        const turn = db
-          .select({ attemptNo: turns.attemptNo })
-          .from(turns)
-          .where(
-            and(
-              eq(turns.campaignId, report.campaignId),
-              eq(turns.id, report.turnId),
-            ),
-          )
-          .get()
-        if (!turn || report.attemptNo > turn.attemptNo) {
-          throw new StorageError('attempt_inactive')
-        }
-        return (
-          db
-            .insert(usageRecords)
-            .values({
-              ...report,
-              id: randomUUID(),
-              createdAt: nonnegative.parse(clock()),
-            })
-            .onConflictDoNothing({
-              target: [usageRecords.campaignId, usageRecords.operationId],
-            })
-            .run().changes === 1
-        )
-      })
+      return storageOperation(() =>
+        db.transaction(
+          (tx) => {
+            const report = usageReportSchema.parse(input)
+            const turn = tx
+              .select({ attemptNo: turns.attemptNo })
+              .from(turns)
+              .where(
+                and(
+                  eq(turns.campaignId, report.campaignId),
+                  eq(turns.id, report.turnId),
+                ),
+              )
+              .get()
+            if (!turn || report.attemptNo > turn.attemptNo)
+              throw new StorageError('attempt_inactive')
+            const identity = and(
+              eq(usageRecords.campaignId, report.campaignId),
+              eq(usageRecords.operationId, report.operationId),
+            )
+            const previous = tx
+              .select()
+              .from(usageRecords)
+              .where(identity)
+              .get()
+            if (!previous) {
+              tx.insert(usageRecords)
+                .values({
+                  ...report,
+                  id: randomUUID(),
+                  createdAt: nonnegative.parse(clock()),
+                })
+                .run()
+              return true
+            }
+            if (
+              previous.billingState !== null ||
+              previous.turnId !== report.turnId ||
+              previous.attemptNo !== report.attemptNo ||
+              previous.provider !== report.provider ||
+              previous.model !== report.model
+            )
+              throw new StorageError('conflict')
+            if (
+              Object.entries(report).every(
+                ([name, value]) =>
+                  previous[name as keyof typeof previous] === value,
+              )
+            )
+              return false
+            if (previous.status !== 'unknown' || report.status !== 'recorded')
+              throw new StorageError('conflict')
+            tx.update(usageRecords)
+              .set(report)
+              .where(and(identity, isNull(usageRecords.billingState)))
+              .run()
+            return true
+          },
+          { behavior: 'immediate' },
+        ),
+      )
     },
   }
 }
