@@ -118,7 +118,9 @@ function readFinal(response: OpenAI.Responses.Response, phase: OperationPhase) {
   )
     throw new GameError('invalid_provider_response')
   if (
-    Buffer.byteLength(content.text) > (phase === 'generate' ? 65_536 : 32_000)
+    phase === 'generate'
+      ? Buffer.byteLength(content.text) > 65_536
+      : content.text.length > 32_000
   )
     throw new GameError('invalid_provider_response')
   let value: unknown
@@ -285,7 +287,9 @@ export function createOpenAiProvider(
         ) {
           buffer += event.delta
           if (
-            Buffer.byteLength(buffer) > (phase === 'generate' ? 65_536 : 32_000)
+            phase === 'generate'
+              ? Buffer.byteLength(buffer) > 65_536
+              : buffer.length > 32_000
           )
             throw new GameError('invalid_provider_response')
           const field =

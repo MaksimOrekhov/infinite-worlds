@@ -116,13 +116,21 @@ export function loadAiConfig(env: NodeJS.ProcessEnv): AiConfig {
     )
   const profiles: OpenAiConfig['profiles'] = {
     interpret: {
-      model: options.IW_OPENAI_INTERPRET_MODEL,
+      model:
+        options.IW_OPENAI_CREATION_NANOUSD &&
+        env.IW_OPENAI_INTERPRET_MODEL === undefined
+          ? 'gpt-6.1-terra'
+          : options.IW_OPENAI_INTERPRET_MODEL,
       effort: options.IW_OPENAI_INTERPRET_EFFORT,
       input: options.IW_OPENAI_INPUT_TOKENS,
       output: options.IW_OPENAI_INTERPRET_OUTPUT,
     },
     narrate: {
-      model: options.IW_OPENAI_NARRATE_MODEL,
+      model:
+        options.IW_OPENAI_CREATION_NANOUSD &&
+        env.IW_OPENAI_NARRATE_MODEL === undefined
+          ? 'gpt-6.2-sol'
+          : options.IW_OPENAI_NARRATE_MODEL,
       effort: options.IW_OPENAI_NARRATE_EFFORT,
       input: options.IW_OPENAI_INPUT_TOKENS,
       output: options.IW_OPENAI_NARRATE_OUTPUT,

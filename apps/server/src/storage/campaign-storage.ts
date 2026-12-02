@@ -145,10 +145,11 @@ export function openCampaignStorage(
 ) {
   const sqlite = storageOperation(() => openMigratedDatabase(path))
   const db = drizzle(sqlite)
+  const jobs = createCampaignJobs(sqlite, clock)
 
   return {
     finance: createFinance(sqlite, clock),
-    jobs: createCampaignJobs(sqlite, clock),
+    jobs,
     close() {
       sqlite.close()
     },
@@ -420,6 +421,7 @@ export function openCampaignStorage(
             ...(generated && {
               definition: campaignDefinitionSchema.parse(generated.definition),
               narrative: narrativeStateSchema.parse(generated.narrative),
+              advice: jobs.advice(campaignId, campaign.worldVersion),
             }),
             locations: tx
               .select()
@@ -608,6 +610,17 @@ export function openCampaignStorage(
                     }
               }
             }
+            const narrative = tx
+              .select({ state: campaignDefinitions.narrative })
+              .from(campaignDefinitions)
+              .where(eq(campaignDefinitions.campaignId, campaignId))
+              .get()
+            if (narrative && narrativeStateSchema.parse(narrative.state).ending)
+              return {
+                status: 'failed',
+                reason: 'rejected',
+                code: 'action_rejected',
+              }
             if (campaign.version !== request.expectedWorldVersion) {
               throw new StorageError('version_conflict')
             }
@@ -765,6 +778,26 @@ export function openCampaignStorage(
                 })
                 .run()
             }
+            if (commit.directorAdviceId) {
+              if (!commit.narrative || commit.narrative.ending)
+                throw new StorageError('invalid_change')
+              const advice = jobs.consumeAdvice(
+                campaignId,
+                expectedVersion,
+                commit.directorAdviceId,
+              )
+              tx.insert(worldEvents)
+                .values({
+                  campaignId,
+                  turnId,
+                  seq: ++seq,
+                  gameTick: commit.gameTick,
+                  type: 'director.highlighted',
+                  payload: { opportunity: advice.opportunity },
+                  causeEventSeq: advice.cause,
+                })
+                .run()
+            }
             const turnEvents = { first: previousEventSeq + 1, last: seq }
             if (commit.narrative) {
               const { markers, offers, promises } = commit.narrative
@@ -782,6 +815,25 @@ export function openCampaignStorage(
                 .where(eq(campaignDefinitions.campaignId, campaignId))
                 .run()
               if (state.changes !== 1) throw new StorageError('invalid_change')
+              jobs.staleDirector(campaignId, worldVersion)
+              if (commit.enableDirector && !commit.narrative.ending) {
+                const trigger = commit.events.findIndex(({ type }) =>
+                  [
+                    'conversation.counter',
+                    'conversation.refuse',
+                    'promise.kept',
+                    'promise.broken',
+                    'fact.disclosed',
+                  ].includes(type),
+                )
+                if (trigger !== -1)
+                  jobs.queueDirector(
+                    campaignId,
+                    worldVersion,
+                    previousEventSeq + trigger + 1,
+                    commit.events[trigger].type,
+                  )
+              }
             }
             for (const change of commit.changes) {
               applyChange(tx, campaignId, change, turnEvents)

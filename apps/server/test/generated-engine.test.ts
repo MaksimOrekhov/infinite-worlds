@@ -46,6 +46,9 @@ it('validates every declared ending using the real simulator and rejects an unre
   expect(() => validatePlayableCampaign(randomUUID(), invalid, 'ru')).toThrow(
     'declared ending',
   )
+  const circular = structuredClone(workshop)
+  circular.routes[0].requires = [{ kind: 'marked', key: 'kept', tick: null }]
+  expect(() => validatePlayableCampaign(randomUUID(), circular, 'ru')).toThrow()
 })
 
 it('gives evidence and threats distinct consequences and rejects private evidence', () => {

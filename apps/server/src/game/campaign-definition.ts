@@ -70,6 +70,16 @@ export const campaignDefinitionSchema = z.strictObject({
     )
     .min(1)
     .max(6),
+  relationships: z
+    .array(
+      z.strictObject({
+        from: key,
+        to: key,
+        trust: z.int().min(-100).max(100),
+        reason: text,
+      }),
+    )
+    .max(12),
   markers: z.array(key).max(16),
   routes: z
     .array(
@@ -250,6 +260,13 @@ export function checkDefinitionReferences(definition: CampaignDefinition) {
   for (const npc of definition.npcs) {
     has(locations, npc.location)
     for (const fact of indexed(npc.knowledge)) has(facts, fact)
+  }
+  indexed(definition.relationships.map(({ from, to }) => from + '/' + to))
+  for (const { from, to } of definition.relationships) {
+    has(npcs, from)
+    has(npcs, to)
+    if (from === to)
+      throw new Error('NPC relationship must name two characters')
   }
   const routePairs = definition.routes.map(({ from, to }) =>
     [from, to].sort().join('/'),

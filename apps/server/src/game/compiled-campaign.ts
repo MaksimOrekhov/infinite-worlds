@@ -56,7 +56,11 @@ export function compileCampaign(
       npcKnowledge: definition.npcs.flatMap(({ key, knowledge }) =>
         knowledge.map((known) => ({ npcId: npc(key), factId: fact(known) })),
       ),
-      relationships: [],
+      relationships: definition.relationships.map(({ from, to, trust }) => ({
+        sourceNpcId: npc(from),
+        targetNpcId: npc(to),
+        trust,
+      })),
     },
     routes: definition.routes.map(({ from, to, requires }) => ({
       from: place(from),

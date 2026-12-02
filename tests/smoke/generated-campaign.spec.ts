@@ -37,20 +37,33 @@ async function setup(page: Page, mode = 'run') {
       else calls.push(event)
     })
   })
-  await page.route('**/api/**', async (route) => {
+  await page.route(/^https?:\/\/[^/]+\/api\//u, async (route) => {
     const request = route.request()
     const url = new URL(request.url())
-    if (url.pathname.endsWith('/events'))
-      return route.fulfill({ contentType: 'text/event-stream', body: '' })
     const result = await fetch(address + url.pathname + url.search, {
       method: request.method() === 'POST' ? 'POST' : 'GET',
       headers: { 'content-type': 'application/json' },
       body: request.postData() ?? undefined,
     })
+    const body = await result.text()
+    const contentType = result.headers.get('content-type') ?? 'application/json'
+    if (contentType.startsWith('text/event-stream')) {
+      for (const line of body.split('\n')) {
+        if (line.startsWith('data: ')) {
+          const progress = JSON.parse(line.slice(6))
+          expect(Object.keys(progress).sort()).toEqual([
+            'attempt',
+            'sequence',
+            'stage',
+          ])
+          expect(typeof progress.stage).toBe('string')
+        }
+      }
+    }
     await route.fulfill({
       status: result.status,
-      contentType: 'application/json',
-      body: await result.text(),
+      contentType,
+      body,
     })
   })
   return {

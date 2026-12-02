@@ -23,7 +23,7 @@ import {
 } from '../storage/contracts.ts'
 import { StorageError } from '../storage/errors.ts'
 import { findScenario } from './fixtures.ts'
-import { compileCampaign } from './compiled-campaign.ts'
+import { campaignEntity, compileCampaign } from './compiled-campaign.ts'
 import { GameError } from './game-error.ts'
 import { initialWorld, type GameWorld } from './model.ts'
 import {
@@ -48,6 +48,7 @@ type Settings = {
   leaseMs?: number
   openAi?: OpenAiConfig
   aiTransport?: AiTransportOptions
+  direct?: (campaignId: string) => void
 }
 
 function stopWaiting<T>(operation: () => Promise<T>, signal: AbortSignal) {
@@ -77,7 +78,14 @@ export function createTurnService(
   const shutdown = new AbortController()
   const active = new Set<Promise<unknown>>()
   const config = settings.openAi
-  const ai = config && createOpenAiProvider(config, settings.aiTransport)
+  const ai =
+    config &&
+    createOpenAiProvider(config, {
+      ...settings.aiTransport,
+      requireKnownCharges:
+        Boolean(config.budget.work) ||
+        settings.aiTransport?.requireKnownCharges,
+    })
   const progress = new Map<string, TurnProgress>()
   const listeners = new Map<string, Set<(event: TurnProgress) => void>>()
 
@@ -241,15 +249,15 @@ export function createTurnService(
           checkDeadline()
           const snapshot = storage.loadWorld(campaignId, attempt)
           if (!snapshot) throw new StorageError('campaign_missing')
-          const settings = campaignSettingsSchema.parse(
+          const campaignSettings = campaignSettingsSchema.parse(
             snapshot.campaign.settings,
           )
-          const game = settings.scenario
+          const game = campaignSettings.scenario
           const scenario = snapshot.definition
             ? compileCampaign(
                 campaignId,
                 snapshot.definition,
-                settings.language,
+                campaignSettings.language,
               )
             : game && findScenario(game.key, game.version)
           if (!scenario) throw new GameError('unsupported_campaign')
@@ -361,6 +369,27 @@ export function createTurnService(
             if (locationId) blocks.unshift({ type: 'location', locationId })
           }
           const { choices, choicePlans } = sceneChoices(result.world, scenario)
+          const advice = !result.world.narrative?.ending
+            ? snapshot.advice
+            : undefined
+          const suggested =
+            advice &&
+            campaignEntity(campaignId, 'opportunity', advice.opportunity)
+          const suggestedChoice =
+            suggested &&
+            choicePlans.find(({ plan }) =>
+              plan.steps.some(
+                ({ command }) =>
+                  command.type === 'decide' &&
+                  command.opportunityId === suggested,
+              ),
+            )
+          if (suggestedChoice) {
+            const index = choices.findIndex(
+              ({ id }) => id === suggestedChoice.id,
+            )
+            choices.unshift(...choices.splice(index, 1))
+          }
           const scene: SceneDraft = {
             title: scenario.seed.settings.title,
             blocks,
@@ -375,21 +404,24 @@ export function createTurnService(
           checkDeadline()
 
           publish('saving')
-          return {
-            status: 'committed',
-            scene: storage.commitTurn(
-              attempt,
-              {
-                gameTick: result.world.campaign.gameTick,
-                narrative: result.world.narrative,
-                events: result.events,
-                changes: result.changes,
-                scene,
-                choicePlans,
-              },
-              expiresAt,
-            ),
-          }
+          const committed = storage.commitTurn(
+            attempt,
+            {
+              gameTick: result.world.campaign.gameTick,
+              narrative: result.world.narrative,
+              directorAdviceId:
+                suggestedChoice && advice ? advice.id : undefined,
+              enableDirector: Boolean(settings.direct && config?.budget.work),
+              events: result.events,
+              changes: result.changes,
+              scene,
+              choicePlans,
+            },
+            expiresAt,
+          )
+          if (scenario.generated && !result.world.narrative?.ending)
+            settings.direct?.(campaignId)
+          return { status: 'committed', scene: committed }
         } catch (error) {
           if (clock() >= leaseUntil) return failedTurn('interrupted')
           if (

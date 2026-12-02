@@ -21,6 +21,7 @@ import { GameError } from '../game/game-error.ts'
 import { type NarrativeProvider } from '../game/narrative.ts'
 import { createTurnService } from '../game/turn-service.ts'
 import { createCampaignCreationService } from '../game/campaign-creation.ts'
+import { createNarrativeDirector } from '../game/narrative-director.ts'
 import { openCampaignStorage } from '../storage/campaign-storage.ts'
 import { StorageError } from '../storage/errors.ts'
 
@@ -86,7 +87,11 @@ export function registerCampaignRoutes(
   let storage: ReturnType<typeof openCampaignStorage> | undefined
   const getStorage = () =>
     (storage ??= openCampaignStorage(options.databasePath, options.clock))
-  const service = createTurnService(getStorage, options)
+  const director = createNarrativeDirector(getStorage, options)
+  const service = createTurnService(getStorage, {
+    ...options,
+    direct: director.schedule,
+  })
   const creation = createCampaignCreationService(getStorage, options)
   const connections = new Set<() => void>()
   const openAi = options.openAi
@@ -104,7 +109,7 @@ export function registerCampaignRoutes(
     })
   app.addHook('preClose', async () => {
     for (const close of connections) close()
-    await Promise.all([service.stop(), creation.stop()])
+    await Promise.all([service.stop(), creation.stop(), director.stop()])
   })
   app.addHook('onClose', async () => {
     storage?.close()

@@ -59,6 +59,7 @@ export const workshop: CampaignDefinition = {
       knowledge: ['schedule', 'letter'],
     },
   ],
+  relationships: [],
   markers: ['accord', 'tension', 'kept', 'broken', 'withdrawn'],
   routes: [{ from: 'yard', to: 'shop', requires: [] }],
   observations: [],
@@ -226,6 +227,7 @@ export const observatory: CampaignDefinition = {
       knowledge: ['wind'],
     },
   ],
+  relationships: [],
   markers: ['cleared', 'surveyed', 'safe'],
   routes: [
     {

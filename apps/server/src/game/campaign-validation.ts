@@ -32,6 +32,7 @@ export function validatePlayableCampaign(
     throw new Error('An ending already applies at creation')
 
   const reached = new Set<string>()
+  const decided = new Set<string>()
   for (const [index, witness] of definition.witnesses.entries()) {
     let world = initial
     for (const [step, move] of witness.steps.entries()) {
@@ -82,12 +83,15 @@ export function validatePlayableCampaign(
           } else command = { type: action, ...refs }
         }
       }
-      world = resolveTurn(
+      const result = resolveTurn(
         world,
         scenario,
         { steps: [{ command, requires: [] }] },
         stableId(id, `witness/${index}/${step}`),
-      ).world
+      )
+      if (action === 'decide' && result.steps[0] === 'success' && target)
+        decided.add(target)
+      world = result.world
     }
     if (world.narrative?.ending !== witness.ending)
       throw new Error('Witness did not reach its declared ending')
@@ -95,5 +99,9 @@ export function validatePlayableCampaign(
   }
   if (reached.size !== definition.endings.length)
     throw new Error('Every ending needs a verified witness')
+  if (definition.opportunities.some(({ key }) => !decided.has(key)))
+    throw new Error(
+      'Every irreversible choice needs a witness reaching an ending',
+    )
   return scenario
 }

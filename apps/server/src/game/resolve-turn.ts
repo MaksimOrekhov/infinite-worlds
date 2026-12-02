@@ -267,8 +267,13 @@ export function resolveTurn(
   }
 
   function mark(key: string | null, cause: number) {
-    if (key && world.narrative && !Object.hasOwn(world.narrative.markers, key))
-      world.narrative.markers[key] = cause
+    if (!key || !world.narrative || Object.hasOwn(world.narrative.markers, key))
+      return
+    world.narrative.markers[key] = cause
+    for (const thread of scenario.generated?.threads ?? []) {
+      if (thread.resolvesWith === key)
+        record('thread.completed', { thread: thread.key }, cause)
+    }
   }
 
   function adjustTrust(npcId: string, delta: number, cause: number) {
@@ -386,24 +391,58 @@ export function resolveTurn(
     const closedThreads = definition.threads.filter(({ resolvesWith }) =>
       Object.hasOwn(state.markers, resolvesWith),
     )
-    const knownActors = definition.npcs.flatMap((npc) =>
-      world.npcs.some(
-        ({ id, knownToPlayer }) =>
-          knownToPlayer &&
-          id === campaignEntity(world.campaign.id, 'npc', npc.key),
-      )
-        ? [npc.name]
-        : [],
-    )
+    for (const thread of definition.threads) {
+      if (!Object.hasOwn(state.markers, thread.resolvesWith))
+        record(
+          'thread.closed',
+          { thread: thread.key, ending: ending.kind },
+          cause || null,
+        )
+    }
+    const english = scenario.seed.settings.language === 'en'
+    const wording = english
+      ? {
+          epilogue: 'Epilogue. ',
+          decisions: 'Decisions: ',
+          kept: 'promise kept',
+          broken: 'promise broken',
+          accepted: 'agreement reached',
+          closed: 'remaining commitment closed',
+        }
+      : {
+          epilogue: 'Эпилог. ',
+          decisions: 'Решения: ',
+          kept: 'обещание выполнено',
+          broken: 'обещание нарушено',
+          accepted: 'договорённость принята',
+          closed: 'оставшееся обязательство закрыто',
+        }
+    const settled = definition.conversations.flatMap((topic) => {
+      const stateOfPromise =
+        topic.followThrough && Object.hasOwn(state.markers, topic.followThrough)
+          ? wording.kept
+          : topic.breachMark && Object.hasOwn(state.markers, topic.breachMark)
+            ? wording.broken
+            : promises.includes(topic.key)
+              ? wording.closed
+              : Object.hasOwn(state.markers, topic.successMark)
+                ? wording.accepted
+                : undefined
+      if (!stateOfPromise) return []
+      const id = campaignEntity(world.campaign.id, 'npc', topic.npc)
+      const actor = world.npcs.find((npc) => npc.id === id && npc.knownToPlayer)
+      return actor ? [`${actor.name} — ${topic.label}: ${stateOfPromise}.`] : []
+    })
+    const decisions = definition.opportunities
+      .filter(({ settles }) => Object.hasOwn(state.markers, settles))
+      .map(({ label }) => label)
     const closure = [
-      'Эпилог. ' + ending.title + '. ' + ending.consequence,
+      wording.epilogue + ending.title + '. ' + ending.consequence,
       ...closedThreads.map(({ consequences }) => consequences),
-      ...(promises.length
-        ? ['Оставшиеся обязательства закрыты вместе с приключением.']
+      ...(decisions.length
+        ? [wording.decisions + decisions.join(', ') + '.']
         : []),
-      ...(knownActors.length
-        ? ['Участники этой истории: ' + knownActors.join(', ') + '.']
-        : []),
+      ...settled,
     ].join(' ')
     record(
       'campaign.ended',

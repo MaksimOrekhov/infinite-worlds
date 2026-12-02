@@ -160,6 +160,8 @@ export const turnAttemptSchema = z.strictObject({
 export const turnCommitSchema = z.strictObject({
   gameTick: nonnegative,
   narrative: narrativeStateSchema.optional(),
+  directorAdviceId: idSchema.optional(),
+  enableDirector: z.boolean().optional(),
   events: z
     .array(
       z.strictObject({

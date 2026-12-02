@@ -226,7 +226,13 @@ it('preserves actual and unresolved entries, audit, and policy when upgrading th
       .prepare('SELECT * FROM usage_records ORDER BY operation_id')
       .all() as Record<string, unknown>[]
     expect(rows.every(({ job_id }) => job_id === null)).toBe(true)
-    expect(rows.map(({ job_id, ...row }) => row)).toEqual(sourceRows)
+    expect(
+      rows.map((row) => {
+        const historical = { ...row }
+        delete historical.job_id
+        return historical
+      }),
+    ).toEqual(sourceRows)
     expect(after.prepare('SELECT * FROM ai_finance_audit').all()).toEqual(
       sourceAudit,
     )

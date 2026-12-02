@@ -52,6 +52,131 @@ export function createCampaignJobs(db: Database, clock: () => number) {
   }
 
   return {
+    queueDirector(
+      campaignId: string,
+      version: number,
+      eventSeq: number,
+      eventType: string,
+    ) {
+      const count = db
+        .prepare<[string], { total: number }>(
+          "SELECT COUNT(*) AS total FROM campaign_jobs WHERE campaign_id = ? AND kind = 'director'",
+        )
+        .get(campaignId)!.total
+      // Initial short-campaign policy. Failed and stale requests still count.
+      if (count >= 2) return
+      const key = stableId(campaignId, 'director/' + eventType)
+      db.prepare(
+        `
+        INSERT INTO campaign_jobs (id, campaign_id, kind, input_json, request_hash, status, attempt_no,
+          world_version, trigger_seq, trigger_key, created_at)
+        VALUES (?, ?, 'director', '{}', ?, 'queued', 0, ?, ?, ?, ?)
+        ON CONFLICT DO NOTHING
+      `,
+      ).run(key, campaignId, key, version, eventSeq, eventType, clock())
+    },
+
+    startDirector(
+      campaignId: string,
+      leaseMs: number,
+      authorize: (attempt: JobAttempt) => void,
+    ) {
+      return db
+        .transaction(() => {
+          const job = db
+            .prepare<
+              [string],
+              { id: string; type: string; world_version: number }
+            >(
+              `
+          SELECT j.id, j.world_version, e.type FROM campaign_jobs j
+          JOIN campaigns c ON c.id = j.campaign_id AND c.world_version = j.world_version
+          JOIN campaign_definitions d ON d.campaign_id = c.id
+          JOIN world_events e ON e.campaign_id = c.id AND e.seq = j.trigger_seq
+          WHERE j.campaign_id = ? AND j.kind = 'director' AND j.status = 'queued'
+            AND json_extract(d.narrative_json, '$.ending') IS NULL
+            AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.campaign_id = c.id AND t.status = 'pending')
+          ORDER BY j.trigger_seq LIMIT 1
+        `,
+            )
+            .get(campaignId)
+          if (!job) return undefined
+          const attempt: JobAttempt = {
+            campaignId,
+            jobId: job.id,
+            attemptNo: 1,
+            kind: 'director',
+          }
+          db.prepare(
+            "UPDATE campaign_jobs SET status = 'pending', attempt_no = 1, lease_until = ? WHERE id = ?",
+          ).run(clock() + leaseMs, job.id)
+          authorize(attempt)
+          return { attempt, version: job.world_version, cause: job.type }
+        })
+        .immediate()
+    },
+
+    finishDirector(attempt: JobAttempt, opportunity: string | null) {
+      db.prepare(
+        `
+        UPDATE campaign_jobs AS j SET status = CASE WHEN ? IS NOT NULL AND EXISTS (
+          SELECT 1 FROM campaigns c JOIN campaign_definitions d ON d.campaign_id = c.id
+          WHERE c.id = j.campaign_id AND c.world_version = j.world_version
+            AND json_extract(d.narrative_json, '$.ending') IS NULL
+            AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.campaign_id = c.id AND t.status = 'pending')
+        ) THEN 'ready' ELSE 'stale' END,
+        checkpoint_json = ?, lease_until = NULL
+        WHERE id = ? AND attempt_no = ? AND status = 'pending' AND lease_until > ?
+      `,
+      ).run(
+        opportunity,
+        JSON.stringify(opportunity),
+        attempt.jobId,
+        attempt.attemptNo,
+        clock(),
+      )
+    },
+
+    advice(campaignId: string, version: number) {
+      const row = db
+        .prepare<
+          [string, number],
+          { id: string; trigger_seq: number; checkpoint_json: string }
+        >(
+          `
+        SELECT j.id, j.trigger_seq, j.checkpoint_json FROM campaign_jobs j
+        JOIN world_events e ON e.campaign_id = j.campaign_id AND e.seq = j.trigger_seq
+        WHERE j.campaign_id = ? AND j.world_version = ? AND j.kind = 'director' AND j.status = 'ready'
+        ORDER BY j.trigger_seq LIMIT 1
+      `,
+        )
+        .get(campaignId, version)
+      if (!row) return undefined
+      const opportunity: unknown = JSON.parse(row.checkpoint_json)
+      return typeof opportunity === 'string'
+        ? { id: row.id, cause: row.trigger_seq, opportunity }
+        : undefined
+    },
+
+    consumeAdvice(campaignId: string, version: number, id: string) {
+      const selected = this.advice(campaignId, version)
+      if (!selected || selected.id !== id)
+        throw new StorageError('invalid_change')
+      db.prepare(
+        "UPDATE campaign_jobs SET status = 'stale', checkpoint_json = NULL WHERE id = ?",
+      ).run(id)
+      return selected
+    },
+
+    staleDirector(campaignId: string, version: number) {
+      db.prepare(
+        `
+        UPDATE campaign_jobs SET status = 'stale', checkpoint_json = NULL
+        WHERE campaign_id = ? AND kind = 'director' AND world_version < ? AND status IN ('queued', 'ready')
+      `,
+      ).run(campaignId, version)
+    },
+
     creationStatus(id: string) {
       const job = creation.get(id)
       return job && publicStatus(job)
