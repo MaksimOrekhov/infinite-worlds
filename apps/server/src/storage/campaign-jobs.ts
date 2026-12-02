@@ -4,9 +4,11 @@ import {
   type CampaignCreationRequest,
   type CampaignCreationStatus,
   type TurnFailureCode,
+  campaignCreationDiagnosticSchema,
   turnFailureCodeSchema,
   turnFailurePolicy,
 } from '@infinite-worlds/contracts'
+import { type CreationDiagnostic } from '../ai/creation-diagnostics.ts'
 import {
   campaignDefinitionSchema,
   type CampaignDefinition,
@@ -50,14 +52,49 @@ export function createCampaignJobs(db: Database, clock: () => number) {
         stage: job.checkpoint_json ? 'opening' : 'generating',
       }
     const code = turnFailureCodeSchema.catch('interrupted').parse(job.error)
+    const phase = job.checkpoint_json ? 'opening' : 'generate'
     const sent = db
       .prepare(
         'SELECT 1 FROM usage_records WHERE job_id = ? AND operation = ? AND sent_at IS NOT NULL',
       )
-      .get(job.id, job.checkpoint_json ? 'opening' : 'generate')
+      .get(job.id, phase)
+    const uncertain = db
+      .prepare(
+        "SELECT 1 FROM usage_records WHERE billing_state IN ('unknown', 'unpriced') OR (job_id = ? AND billing_state = 'dispatching')",
+      )
+      .get(job.id)
+    const latest = db
+      .prepare<
+        [string, number],
+        { phase: string; step: string; reason: string }
+      >(
+        `
+      SELECT u.operation AS phase, json_extract(a.detail, '$.step') AS step,
+        json_extract(a.detail, '$.reason') AS reason
+      FROM ai_finance_audit a JOIN usage_records u ON u.operation_id = a.operation_id AND u.campaign_id = a.campaign_id
+      WHERE u.job_id = ? AND u.attempt_no = ? AND a.event = 'creation_failure'
+      ORDER BY a.id DESC LIMIT 1
+      `,
+      )
+      .get(job.id, job.attempt_no)
+    const diagnostic = campaignCreationDiagnosticSchema.safeParse(
+      latest ??
+        (job.status === 'pending'
+          ? { phase, step: 'response', reason: 'lease_lost' }
+          : undefined),
+    ).data
+    const retryable = turnFailurePolicy[code].retryable && !sent && !uncertain
     return {
       status: 'failed',
-      error: { code, retryable: turnFailurePolicy[code].retryable && !sent },
+      error: { code, retryable },
+      ...(diagnostic && { diagnostic }),
+      recovery: uncertain
+        ? 'reconcile'
+        : !retryable
+          ? 'unavailable'
+          : job.checkpoint_json
+            ? 'resume_opening'
+            : 'resubmit',
     }
   }
 
@@ -297,13 +334,37 @@ export function createCampaignJobs(db: Database, clock: () => number) {
         throw new StorageError('attempt_inactive')
     },
 
-    fail(attempt: JobAttempt, error: TurnFailureCode) {
-      db.prepare(
-        `
-        UPDATE campaign_jobs SET status = 'failed', error = ?, lease_until = NULL
-        WHERE id = ? AND attempt_no = ? AND status = 'pending' AND lease_until > ?
-      `,
-      ).run(error, attempt.jobId, attempt.attemptNo, clock())
+    fail(
+      attempt: JobAttempt,
+      error: TurnFailureCode,
+      diagnostic?: CreationDiagnostic,
+    ) {
+      db.transaction(() => {
+        const now = clock()
+        const updated = db
+          .prepare(
+            `
+          UPDATE campaign_jobs SET status = 'failed', error = ?, lease_until = NULL
+          WHERE id = ? AND attempt_no = ? AND status = 'pending'
+            AND (kind = 'creation' OR lease_until > ?)
+          `,
+          )
+          .run(error, attempt.jobId, attempt.attemptNo, now)
+        if (updated.changes && diagnostic && attempt.kind === 'creation')
+          db.prepare(
+            `
+            INSERT INTO ai_finance_audit (campaign_id, operation_id, event, detail, created_at)
+            SELECT campaign_id, operation_id, 'creation_failure', ?, ?
+            FROM usage_records WHERE job_id = ? AND attempt_no = ? AND operation = ?
+            `,
+          ).run(
+            JSON.stringify(diagnostic),
+            now,
+            attempt.jobId,
+            attempt.attemptNo,
+            diagnostic.phase,
+          )
+      }).immediate()
     },
   }
 }

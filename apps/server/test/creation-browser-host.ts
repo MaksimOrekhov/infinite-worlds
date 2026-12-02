@@ -10,11 +10,33 @@ const [, , databasePath, mode] = process.argv
 await migrateDatabase(databasePath)
 const input = createInterface({ input: process.stdin })
 const resumed = new Promise<void>((resolve) => input.on('line', resolve))
+let openingCountFailed = false
 const transport = offlineCampaignTransport({
   async intercept(phase, count) {
     console.log(JSON.stringify({ phase, count }))
     if (mode === 'pause' && phase === 'iw_campaign_definition_v1' && !count)
       await resumed
+    if (
+      mode === 'generation-http-error' &&
+      phase === 'iw_campaign_definition_v1' &&
+      !count
+    )
+      return Response.json(
+        { error: { code: 'server_error', message: 'private fixture error' } },
+        { status: 503 },
+      )
+    if (
+      mode === 'opening-count-error' &&
+      phase === 'iw_opening_v1' &&
+      count &&
+      !openingCountFailed
+    ) {
+      openingCountFailed = true
+      return Response.json(
+        { error: { code: 'server_error', message: 'private fixture error' } },
+        { status: 503 },
+      )
+    }
   },
 })
 const app = buildApp(creatorEnvironment, {

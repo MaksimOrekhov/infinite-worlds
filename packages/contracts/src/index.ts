@@ -317,13 +317,42 @@ export const campaignErrorSchema = z.strictObject({
   retryable: z.boolean(),
 })
 
+export const campaignCreationFailureReasonSchema = z.enum([
+  'connect_timeout',
+  'idle_timeout',
+  'phase_deadline',
+  'job_deadline',
+  'server_shutdown',
+  'lease_lost',
+  'transport',
+  'http_error',
+  'provider_terminal',
+  'invalid_response',
+  'invalid_definition',
+])
+export type CampaignCreationFailureReason = z.infer<
+  typeof campaignCreationFailureReasonSchema
+>
+export const campaignCreationDiagnosticSchema = z.strictObject({
+  phase: z.enum(['generate', 'opening']),
+  step: z.enum(['count', 'response', 'validation']),
+  reason: campaignCreationFailureReasonSchema,
+})
+
 export const campaignCreationStatusSchema = z.discriminatedUnion('status', [
   z.strictObject({
     status: z.literal('pending'),
     stage: z.enum(['generating', 'opening']),
   }),
   z.strictObject({ status: z.literal('ready'), campaignId: id }),
-  z.strictObject({ status: z.literal('failed'), error: campaignErrorSchema }),
+  z.strictObject({
+    status: z.literal('failed'),
+    error: campaignErrorSchema,
+    diagnostic: campaignCreationDiagnosticSchema.optional(),
+    recovery: z
+      .enum(['resume_opening', 'resubmit', 'reconcile', 'unavailable'])
+      .optional(),
+  }),
 ])
 export type CampaignCreationStatus = z.infer<
   typeof campaignCreationStatusSchema
