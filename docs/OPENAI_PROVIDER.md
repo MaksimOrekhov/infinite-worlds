@@ -18,22 +18,172 @@ USD за миллион токенов, Standard, короткий контек�
 
 ## Безопасный первый запуск
 
-Тариф `POST /v1/responses/input_tokens` остаётся блокером для игры с динамическими запросами. Официальное описание endpoint и пример контроллера расходов подтверждают способ подсчёта, а публичный прайс не устанавливает стоимость этого обращения. Строка `IW_OPENAI_TOKEN_COUNT_TERMS` хранит ссылку на внешнее подтверждение и проверяется как настройка запуска. Из её наличия нельзя вывести цену endpoint. [Документация подсчёта](https://developers.openai.com/api/reference/resources/responses/subresources/input_tokens/methods/count) · [Пример контроллера OpenAI](https://developers.openai.com/cookbook/articles/per_run_spending_controller_responses_api) · [Тарифы](https://developers.openai.com/api/docs/pricing)
+OpenAI подтверждает, что `POST /v1/responses/input_tokens` бесплатен и не расходует обычную квоту inference модели. Генерация через `POST /v1/responses` тарифицируется отдельно. `IW_OPENAI_TOKEN_COUNT_TERMS` сохраняет ссылку на это подтверждение в конфигурации и аудите динамического подсчёта. [Подтверждение OpenAI](https://help.openai.com/en/articles/4936856-understanding-and-counting-tokens) · [Контракт endpoint](https://developers.openai.com/api/reference/resources/responses/subresources/input_tokens/methods/count)
 
-После отдельного разрешения владельца:
+**Бюджет ниже предложен к утверждению.** Команды, которые обращаются к OpenAI, выполняются только после отдельного разрешения владельца, включая бесплатный подсчёт. До этого доступны подготовка конфигурации и dry-run.
 
-1. Создать выделенный OpenAI Project для Infinite Worlds с отдельным ключом и доступом только к необходимым API. В выбранном проекте проверить наличие `gpt-6-luna` и `gpt-6.1-terra`, а для расширенного теста — `gpt-6.2-sol`. Для проверки использовать консоль проекта или отдельно разрешённый запрос списка моделей с тем же ключом и project ID. Публичный каталог не подтверждает доступ проекта. [Доступность моделей](https://developers.openai.com/api/docs/guides/rate-limits#model-availability)
-2. Получить актуальное письменное подтверждение для **конкретного проекта, тарифа и endpoint** из официального прайса с явной строкой для подсчёта либо от поддержки OpenAI. Уточнить цену вызова, тарификацию токенов, применимость к каждой модели и Standard, а также условия для отклонённых вызовов. Сохранить ссылку или номер обращения, дату, модель и tier. Отсутствие начисления в неполном отчёте Usage не доказывает нулевую цену.
-3. Только при подтверждённой нулевой цене и отдельном разрешении на вспомогательные обращения задать `IW_OPENAI_TOKEN_COUNT_POLICY=verified-free` и `IW_OPENAI_TOKEN_COUNT_TERMS` со ссылкой на доказательство. Игра автоматически считает динамический вход для каждого этапа на тех же модели, сообщениях, инструкциях, схеме и параметрах кеша. Содержимое генерации после подсчёта не меняется. Лимит — один вспомогательный вызов на этап попытки. В аудите отдельно фиксируются начало подсчёта, результат и задержка. `pnpm ai:ledger counts` показывает количество запрошенных и завершённых подсчётов и число полученных результатов. При сбое верификатора генерация блокируется.
-4. Ограничить первый пилот одной тестовой кампанией и заранее согласованной серией. Например, для Luna + Terra при верхней границе 4096 входных токенов и выходе 1024/2048 консервативная стоимость полного хода с холодным кешем составляет **$0,016384**. Для пяти свободных ходов можно согласовать лимиты **$0,02 на запрос и ход, $0,10 на кампанию и приложение**. В nanoUSD это `20000000` и `100000000` соответственно. Первым выполнить один готовый выбор, сверить usage, локальный резерв и отчёт выделенного проекта. Настройки бюджета OpenAI дополняют локальный guard.
+### Проект и серверный ключ
 
-Для фиксированного benchmark подходит заранее проверенный файл `IW_OPENAI_VERIFIED_COUNTS_FILE`. Поля файла: `source` со значением `responses.input_tokens`, `tariff` со значением `openai-standard-2026-12-02` и `counts` как отображение SHA-256 запроса в целое количество входных токенов. Хеш привязан к модели, точному входу, схеме и параметрам. Для произвольных игровых действий и развивающихся сцен практический путь — разрешённый динамический подсчёт.
+1. В [OpenAI API Platform](https://platform.openai.com/) владелец организации выбирает нужную организацию и в переключателе проектов нажимает **Create project**. Создайте проект `Infinite Worlds Pilot` с глобальным размещением для используемого приложением хоста `api.openai.com`. Запишите ID проекта и начальный остаток расходов. В **Limits → Model usage** проверьте доступность `gpt-6-luna`, `gpt-6.1-terra` и `gpt-6.2-sol`. При отсутствии одной из моделей приостановите соответствующий этап. [Управление проектами](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform)
+2. В настройках проекта откройте **Members → + Service account** и создайте `infinite-worlds-pilot`. Сохраните выданный ключ в игнорируемом файле `.local/openai-pilot.env` с доступом только для владельца. В **API Keys** ограничьте ключ записью для Responses и подсчёта входа в пределах доступных в интерфейсе разрешений. Используйте ключ только в серверных командах этого проекта. [Разрешения ключей](https://help.openai.com/en/articles/8867743-assign-api-key-permissions) · [Хранение ключей](https://help.openai.com/en/articles/5112595-best-practices-for-api-key-safety)
+3. В **Limits** установите лимит проекта $1 и оповещения о расходах, если эти значения доступны. При наличии **Enforce a hard limit** включите его после согласования. Данные и блокировка на стороне OpenAI могут запаздывать, поэтому лимиты SQLite остаются обязательными. [Лимиты проектов](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform#set-spend-limits-and-alerts)
 
-### Если цена подсчёта неизвестна
+### Конфигурация и лимиты
 
-Оставить mock и платную отправку заблокированной. Условный альтернативный пилот может резервировать **весь опубликованный максимум входа модели** без вспомогательного обращения. Для Luna и Terra это по 922 000 входных токенов. При Standard, дорогом сценарии холодной записи кеша на 30 минут и выходных лимитах 1024/2048 верхние оценки составляют **$0,231268 для Luna** и **$2,320360 для Terra**, всего **$2,551628 на свободный ход**. Используются ставки длинного контекста и ограничения официальных профилей, без предположений о cache hit. [Лимиты Luna](https://developers.openai.com/api/docs/models/gpt-6-luna) · [Лимиты Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra) · [Тарифы](https://developers.openai.com/api/docs/pricing)
+Все команды ниже выполняются из корня репозитория в POSIX-совместимой оболочке, например zsh. Соберите контракты командой `pnpm --filter @infinite-worlds/contracts build`. Для обоих запусков используйте одну машину и сохраняйте журналы. Запускайте пилот в отдельной оболочке без `CI` и `INFINITE_WORLDS_BROWSER_TEST`. Уже экспортированные переменные, включая ключ и идентификаторы организации и проекта, имеют приоритет над `--env-file`. Уберите конфликтующие значения перед запуском.
 
-Такой резерв не подтверждает соблюдение лимита **4096** на конкретном динамическом входе. Это вариант для отдельного согласования лимита входа и бюджета, а не режим текущего пилота. Оценка по байтам или символам используется только как дополнительный технический предел, а не как доказательство числа тарифицируемых токенов.
+Общие значения в `.local/openai-pilot.env`. Впишите выданный ключ локально.
+
+```dotenv
+OPENAI_API_KEY=
+IW_NARRATIVE_PROVIDER=openai
+IW_OPENAI_TARIFF=openai-standard-2026-12-02
+IW_OPENAI_TIER=default
+IW_OPENAI_INPUT_TOKENS=4096
+IW_OPENAI_INTERPRET_OUTPUT=1024
+IW_OPENAI_NARRATE_OUTPUT=2048
+IW_OPENAI_MAX_ATTEMPTS=1
+IW_OPENAI_CONCURRENCY=1
+```
+
+| Назначение | Журнал SQLite                         | На запрос | На ход | На кампанию и приложение |
+| ---------- | ------------------------------------- | --------: | -----: | -----------------------: |
+| Benchmark  | `.local/data/openai-benchmark.sqlite` |    $0,031 | $0,031 |                    $0,46 |
+| Игра       | `.local/data/infinite-worlds.sqlite`  |     $0,02 |  $0,02 |                    $0,44 |
+| Запас      | Остаётся вне обоих журналов           |         — |      — |                    $0,10 |
+
+Предложенные лимиты двух журналов дают $0,90 активного бюджета. Запас $0,10 не распределяйте без отдельного согласования. Запускайте этапы последовательно и сверяйте уже подтверждённые расходы и открытые резервы. Суммы в каждом журнале накопительные. Для игры Luna + Terra полный свободный ход резервирует до $0,016384, а готовый выбор использует только Terra и резервирует до $0,015360. Самый дорогой запрос benchmark при заданных лимитах резервирует $0,030720. Все значения рассчитаны для Standard и холодной записи кеша на 30 минут. SDK выполняет каждое обращение без автоматического повтора. В пилоте допускается одна попытка на ход.
+
+### Benchmark после разрешения
+
+Файл аттестаций нужен для проверки бюджета всей серии до первой генерации. Игровой динамический режим его не заменяет. Подготовьте манифест локально, без ключа и сети.
+
+```sh
+umask 077
+mkdir -p .local
+IW_NARRATIVE_PROVIDER=mock pnpm ai:benchmark --emit-count-inputs > .local/openai-benchmark-inputs.json
+```
+
+После разрешения на подсчёт выполните следующую команду. Она отправляет ровно один запрос подсчёта для каждого уникального входа из манифеста, до 32 обращений, сверяет границу 4096 и сохраняет число токенов по SHA-256 запроса. Она останавливается при ошибке, не повторяет запрос и создаёт файл аттестаций только после полного подсчёта. Вывод в отдельном локальном журнале сохраняет время, хеш, модель, статус и идентификатор обращения, если OpenAI его возвращает.
+
+```sh
+node --env-file=.local/openai-pilot.env --input-type=module - <<'JS' >> .local/openai-benchmark-counts.jsonl
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+
+const destination = '.local/openai-verified-counts.json'
+const apiKey = process.env.OPENAI_API_KEY
+const manifest = JSON.parse(readFileSync('.local/openai-benchmark-inputs.json', 'utf8'))
+if (existsSync(destination) || !apiKey || !manifest.dryRun ||
+    manifest.generations !== 32 || manifest.cases.length !== 32 ||
+    manifest.tariff !== 'openai-standard-2026-12-02' ||
+    manifest.cases.some(({ digest, model, countInput }) =>
+      !/^[0-9a-f]{64}$/.test(digest) || countInput?.model !== model)) {
+  throw new Error('Проверьте ключ, dry-run и путь для нового файла аттестаций')
+}
+
+const counts = {}
+for (const { digest, model, countInput } of manifest.cases) {
+  if (Object.hasOwn(counts, digest)) continue
+  const stamp = { at: new Date().toISOString(), digest, model }
+  console.log(JSON.stringify({ ...stamp, event: 'count_requested' }))
+  const response = await fetch('https://api.openai.com/v1/responses/input_tokens', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
+    body: JSON.stringify(countInput),
+    redirect: 'error',
+    signal: AbortSignal.timeout(10_000),
+  })
+  console.log(JSON.stringify({ ...stamp, event: 'count_response',
+    status: response.status, requestId: response.headers.get('x-request-id') }))
+  if (!response.ok) throw new Error('Подсчёт отклонён: HTTP ' + response.status)
+  const { input_tokens } = await response.json()
+  if (!Number.isSafeInteger(input_tokens) || input_tokens < 1 || input_tokens > 4096) {
+    throw new Error('Вход не подтверждён в пределах 4096 токенов: ' + digest)
+  }
+  counts[digest] = input_tokens
+  console.log(JSON.stringify({ ...stamp, event: 'count_verified', input_tokens }))
+}
+writeFileSync(destination, JSON.stringify({
+  source: 'responses.input_tokens', tariff: manifest.tariff, counts,
+}), { flag: 'wx', mode: 0o600 })
+JS
+```
+
+Задайте в `.local/openai-benchmark.env` отдельные лимиты в nanoUSD. Бюджет $0,46 покрывает сухую верхнюю оценку $0,458752 на новом журнале. Если журнал уже использовался, предварительная проверка учтёт ранее занятый бюджет. Сохраните журнал и остановитесь, если проверка отклонит серию.
+
+```dotenv
+IW_OPENAI_REQUEST_NANOUSD=31000000
+IW_OPENAI_TURN_NANOUSD=31000000
+IW_OPENAI_CAMPAIGN_NANOUSD=460000000
+IW_OPENAI_APPLICATION_NANOUSD=460000000
+IW_OPENAI_VERIFIED_COUNTS_FILE=.local/openai-verified-counts.json
+```
+
+Только после разрешения на генерации запустите серию. Benchmark самостоятельно мигрирует свой файл SQLite. При прерывании сохраните отчёт и журнал для сверки перед любым повторным запуском.
+
+```sh
+IW_BENCHMARK_APPROVED=1 node --env-file=.local/openai-pilot.env --env-file=.local/openai-benchmark.env \
+  apps/server/src/ai/benchmark.ts --run --max-generations 32 --budget-nanousd 460000000 \
+  > ".local/openai-benchmark-results-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
+```
+
+### Игра после разрешения
+
+Задайте в `.local/openai-game.env` динамическую верификацию и отдельные лимиты. Уберите `IW_OPENAI_VERIFIED_COUNTS_FILE` из окружения игрового процесса. Подсчёт выполняется перед каждой генерацией для тех же полей входа, схемы и параметров модели. Аудит игры хранит запрос подсчёта, результат и задержку. Если верификатор недоступен, ответ некорректен или вход больше 4096 токенов, генерация блокируется.
+
+```dotenv
+IW_OPENAI_INTERPRET_MODEL=gpt-6-luna
+IW_OPENAI_NARRATE_MODEL=gpt-6.1-terra
+IW_OPENAI_INTERPRET_EFFORT=low
+IW_OPENAI_NARRATE_EFFORT=low
+IW_OPENAI_TOKEN_COUNT_POLICY=verified-free
+IW_OPENAI_TOKEN_COUNT_TERMS=https://help.openai.com/en/articles/4936856-understanding-and-counting-tokens
+IW_OPENAI_REQUEST_NANOUSD=20000000
+IW_OPENAI_TURN_NANOUSD=20000000
+IW_OPENAI_CAMPAIGN_NANOUSD=440000000
+IW_OPENAI_APPLICATION_NANOUSD=440000000
+```
+
+После benchmark сверяйте его расходы отдельно и запускайте игру. Остановите предыдущий экземпляр приложения перед миграцией.
+
+```sh
+pnpm db:migrate
+node --env-file=.local/openai-pilot.env --env-file=.local/openai-game.env scripts/dev.mts
+```
+
+Откройте `http://127.0.0.1:5173`, заведите одну тестовую кампанию и проверьте режим и начальное состояние бюджета локальными GET-запросами.
+
+```sh
+curl -fsS http://127.0.0.1:3001/api/narrative/settings
+curl -fsS http://127.0.0.1:3001/api/usage
+```
+
+Начните с одного готового выбора. После подтверждения сцены и сверки расхода проверьте одно свободное действие. При блокировке бюджета или несовпадении политики сохраните журнал и остановите пилот для сверки. Для возврата в mock остановите процесс с файлами пилота и запустите `IW_NARRATIVE_PROVIDER=mock pnpm dev`.
+
+### Сверка после каждого этапа
+
+1. Запишите интервал этапа в UTC. Для benchmark используйте поля `metrics` записей `sample` и запись `totals` из `.local/openai-benchmark-results-*.jsonl`, для игры — итоговый `GET /api/usage` или диагностику расходов в настройках. Сравните подтверждённую сумму, активный резерв и неизвестный расход с исходным состоянием соответствующего журнала. После остановки приложения выполните `pnpm ai:ledger list --benchmark` для benchmark или `pnpm ai:ledger list` для игры, чтобы найти незавершённые и неоценённые операции.
+2. Сверьте фактические input, cached input, output и reasoning по `usage_records` соответствующей базы и отчёту benchmark. Reasoning уже входит в output. Подсчёты benchmark учтены в `.local/openai-benchmark-counts.jsonl`, игровые подсчёты показывает `pnpm ai:ledger counts`. Эти обращения учитываются отдельно от генераций.
+3. В **Analytics → Usage** выбранного проекта проверьте токены и стоимость по интервалу UTC, моделям и ключу, где доступен такой фильтр. Сверьте суммарный Spend проекта с суммой двух локальных журналов. При задержке отчёта, расхождении, неизвестном начислении или неожиданной модели приостановите следующий этап до сверки. Ручная сверка операции требует подтверждения её суммы и завершения. [Сверка Usage и Spend](https://help.openai.com/en/articles/10478918-reviewing-api-usage-and-costs)
+
+Для сверки отдельных операций можно выгрузить строки SQLite через `sqlite3` в режиме только чтения. Для benchmark замените путь на `.local/data/openai-benchmark.sqlite`.
+
+```sh
+sqlite3 -header -csv 'file:.local/data/infinite-worlds.sqlite?mode=rw' <<'SQL'
+  PRAGMA query_only = ON;
+  SELECT datetime(sent_at / 1000, 'unixepoch') AS sent_utc,
+         provider_request_id, provider_response_id, actual_model, service_tier,
+         input_tokens, cached_input_tokens, cache_write_30m, cache_write_12h,
+         output_tokens, reasoning_tokens, actual_nano, billing_state
+  FROM usage_records
+  WHERE sent_at IS NOT NULL
+  ORDER BY sent_at;
+SQL
+```
+
+### Если условия подсчёта изменятся
+
+При недоступности официального подтверждения выключите `verified-free` и оставьте динамические запросы в mock. Консервативная верхняя оценка свободного хода по полному опубликованному максимуму 922 000 входных токенов каждой модели, выходу 1024/2048 и холодному кешу 30 минут составляет $0,231268 для Luna и $2,320360 для Terra, всего $2,551628. Такой расчёт выходит за бюджет пилота и не подтверждает соблюдение лимита 4096 для конкретного запроса. [Лимиты Luna](https://developers.openai.com/api/docs/models/gpt-6-luna) · [Лимиты Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra) · [Тарифы](https://developers.openai.com/api/docs/pricing)
 
 ## Финансовый журнал и сверка
 
