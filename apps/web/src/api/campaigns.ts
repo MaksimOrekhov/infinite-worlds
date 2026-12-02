@@ -141,6 +141,14 @@ const creations = '/api/campaign-creations'
 export const campaignCreationApi = {
   submit: (creation: CampaignCreationRequest, signal: AbortSignal) =>
     request('', campaignCreationStatusSchema, signal, creation, creations),
+  recover: (key: string, signal: AbortSignal) =>
+    request(
+      `/${encodeURIComponent(key)}/recover`,
+      campaignCreationStatusSchema,
+      signal,
+      {},
+      creations,
+    ),
   status: (key: string, signal: AbortSignal) =>
     request(
       '/' + encodeURIComponent(key),

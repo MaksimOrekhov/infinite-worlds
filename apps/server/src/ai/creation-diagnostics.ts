@@ -19,12 +19,24 @@ export type CreationDiagnostic = {
   usageReceived?: boolean
 }
 
+export type ProviderRestriction = {
+  code: 'provider_auth' | 'provider_busy'
+  block?: 'provider_auth'
+  retryAfter?: number
+}
+
 export class CreationFailure extends GameError {
   readonly diagnostic: CreationDiagnostic
+  readonly restriction?: ProviderRestriction
 
-  constructor(code: TurnFailureCode, diagnostic: CreationDiagnostic) {
+  constructor(
+    code: TurnFailureCode,
+    diagnostic: CreationDiagnostic,
+    restriction?: ProviderRestriction,
+  ) {
     super(code)
     this.diagnostic = diagnostic
+    this.restriction = restriction
   }
 }
 

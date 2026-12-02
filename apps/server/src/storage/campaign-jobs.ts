@@ -18,7 +18,7 @@ import {
   futureEventProposal,
   type FutureEventProposal,
 } from '../game/future-events.ts'
-import { type JobAttempt } from './finance.ts'
+import { type createFinance, type JobAttempt } from './finance.ts'
 import { StorageError } from './errors.ts'
 
 type CreationJob = {
@@ -38,31 +38,81 @@ type DirectorAdvice = {
   proposal?: FutureEventProposal
 }
 
-export function createCampaignJobs(db: Database, clock: () => number) {
+export function createCampaignJobs(
+  db: Database,
+  clock: () => number,
+  creationBillingStatus: ReturnType<
+    typeof createFinance
+  >['creationBillingStatus'],
+) {
   const creation = db.prepare<[string], CreationJob>(
     "SELECT * FROM campaign_jobs WHERE id = ? AND kind = 'creation'",
   )
 
+  const background = db.prepare<
+    [string, number],
+    {
+      state: string
+      remote_status: string | null
+      deadline_at: number
+      recover_until: number
+      auto_polls: number
+      manual_polls: number
+    }
+  >(`
+    SELECT g.state, g.remote_status, g.deadline_at, g.recover_until, g.auto_polls, g.manual_polls
+    FROM background_generations g JOIN usage_records u
+      ON u.campaign_id = g.campaign_id AND u.operation_id = g.operation_id
+    WHERE g.job_id = ? AND u.attempt_no = ?
+  `)
+
   function publicStatus(job: CreationJob): CampaignCreationStatus {
+    const code = turnFailureCodeSchema.catch('interrupted').parse(job.error)
     if (job.status === 'ready')
       return { status: 'ready', campaignId: job.campaign_id }
-    if (job.status === 'pending' && (job.lease_until ?? 0) > clock())
+    const remote = background.get(job.id, job.attempt_no)
+    const now = clock()
+    const active = job.status === 'pending' && (job.lease_until ?? 0) > now
+    if (remote?.state === 'staged')
+      return {
+        status: 'pending',
+        stage: job.checkpoint_json ? 'opening' : 'validating',
+      }
+    if (remote && ['polling', 'paused'].includes(remote.state)) {
+      if (
+        active ||
+        (remote.state === 'polling' &&
+          remote.deadline_at > now &&
+          remote.auto_polls < 50)
+      )
+        return {
+          status: 'pending',
+          stage: !active
+            ? 'recovering'
+            : remote.remote_status === 'queued' ||
+                remote.remote_status === 'in_progress'
+              ? remote.remote_status
+              : 'recovering',
+        }
+      if (remote.recover_until > now && remote.manual_polls < 8)
+        return {
+          status: 'failed',
+          error: { code, retryable: false },
+          recovery: 'recover_background',
+        }
+    }
+    if (active)
       return {
         status: 'pending',
         stage: job.checkpoint_json ? 'opening' : 'generating',
       }
-    const code = turnFailureCodeSchema.catch('interrupted').parse(job.error)
     const phase = job.checkpoint_json ? 'opening' : 'generate'
     const sent = db
       .prepare(
         'SELECT 1 FROM usage_records WHERE job_id = ? AND operation = ? AND sent_at IS NOT NULL',
       )
       .get(job.id, phase)
-    const uncertain = db
-      .prepare(
-        "SELECT 1 FROM usage_records WHERE billing_state IN ('unknown', 'unpriced') OR (job_id = ? AND billing_state = 'dispatching')",
-      )
-      .get(job.id)
+    const billing = creationBillingStatus(job.id)
     const latest = db
       .prepare<
         [string, number],
@@ -83,18 +133,24 @@ export function createCampaignJobs(db: Database, clock: () => number) {
           ? { phase, step: 'response', reason: 'lease_lost' }
           : undefined),
     ).data
-    const retryable = turnFailurePolicy[code].retryable && !sent && !uncertain
+    const retryable =
+      turnFailurePolicy[code].retryable &&
+      !sent &&
+      !billing.blocking &&
+      !billing.accepted
     return {
       status: 'failed',
       error: { code, retryable },
       ...(diagnostic && { diagnostic }),
-      recovery: uncertain
+      recovery: billing.blocking
         ? 'reconcile'
-        : !retryable
-          ? 'unavailable'
-          : job.checkpoint_json
-            ? 'resume_opening'
-            : 'resubmit',
+        : billing.accepted
+          ? 'edit_reserved'
+          : !retryable
+            ? 'unavailable'
+            : job.checkpoint_json
+              ? 'resume_opening'
+              : 'resubmit',
     }
   }
 
@@ -231,8 +287,10 @@ export function createCampaignJobs(db: Database, clock: () => number) {
     },
 
     creationStatus(id: string) {
-      const job = creation.get(id)
-      return job && publicStatus(job)
+      return db.transaction(() => {
+        const job = creation.get(id)
+        return job && publicStatus(job)
+      })()
     },
 
     startCreation(

@@ -31,6 +31,7 @@ export const sampleBrief: CampaignBrief = {
   wishes: '',
 }
 type OfflineBody = {
+  background?: boolean
   model: string
   input: [{ role: string }, { content: string }]
   text: { format: { name: string } }
@@ -48,6 +49,7 @@ export function offlineCampaignTransport(
 ) {
   const calls: { phase: string; count: boolean; bytes: number }[] = []
   let definitions = 0
+  let responseIds = 0
   const fetch: typeof globalThis.fetch = async (url, init) => {
     const raw = String(init?.body)
     const body = JSON.parse(raw) as OfflineBody
@@ -63,7 +65,24 @@ export function offlineCampaignTransport(
       body,
       init?.signal ?? undefined,
     )
-    if (intercepted) return intercepted
+    if (intercepted) {
+      if (
+        !body.background ||
+        !intercepted.headers.get('content-type')?.includes('text/event-stream')
+      )
+        return intercepted
+      const line = (await intercepted.text())
+        .split('\n')
+        .find((part) => part.startsWith('data: '))
+      if (!line) throw new Error('Expected an SSE terminal fixture')
+      return Response.json(
+        {
+          ...JSON.parse(line.slice(6)).response,
+          id: `resp_offline_${++responseIds}`,
+        },
+        { headers: { 'x-request-id': 'req_offline' } },
+      )
+    }
     if (count)
       return Response.json({
         object: 'response.input_tokens',
@@ -110,6 +129,12 @@ export function offlineCampaignTransport(
       default:
         throw new Error('Unexpected offline phase')
     }
+    if (body.background)
+      return backgroundResponse(
+        body.model,
+        `resp_offline_${++responseIds}`,
+        result,
+      )
     return ResponseSse(body.model, result)
   }
   return { fetch, calls }
@@ -152,5 +177,35 @@ export function ResponseSse(
         'x-request-id': 'req_offline',
       },
     },
+  )
+}
+
+export function backgroundResponse(
+  model: string,
+  id: string,
+  result: unknown,
+  status = 'completed',
+  usage: typeof offlineUsage | null = offlineUsage,
+) {
+  return Response.json(
+    {
+      id,
+      model,
+      status,
+      service_tier: 'default',
+      usage,
+      output:
+        result === undefined
+          ? []
+          : [
+              {
+                type: 'message',
+                content: [
+                  { type: 'output_text', text: JSON.stringify(result) },
+                ],
+              },
+            ],
+    },
+    { headers: { 'x-request-id': 'req_offline' } },
   )
 }

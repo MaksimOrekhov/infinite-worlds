@@ -43,6 +43,13 @@
       "when": 1796202742948,
       "tag": "0005_campaign_jobs_finance",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1796215743846,
+      "tag": "0006_background_recovery",
+      "breakpoints": true
     }
   ]
 }

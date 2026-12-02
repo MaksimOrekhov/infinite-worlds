@@ -191,11 +191,26 @@ export function responsesRequest(
 }
 
 export type ResponsesRequest = ReturnType<typeof responsesRequest>
-export function requestDigest(request: ResponsesRequest) {
+export function backgroundRequest(
+  profile: ModelProfile,
+  input: { brief: CampaignBrief; variety: string },
+) {
+  return {
+    ...responsesRequest('generate', profile, input),
+    background: true,
+    stream: false,
+    background_options: { completion_window: 'soonest' },
+  } satisfies OpenAI.Responses.ResponseCreateParamsNonStreaming
+}
+
+export type AttestedRequest =
+  ResponsesRequest | ReturnType<typeof backgroundRequest>
+
+export function requestDigest(request: AttestedRequest) {
   return createHash('sha256').update(JSON.stringify(request)).digest('hex')
 }
 
-export function tokenCountRequest(request: ResponsesRequest) {
+export function tokenCountRequest(request: AttestedRequest) {
   const { model, input, text, reasoning, tools, truncation } = request
   // The SDK accepts the input's content-level cache breakpoint. The
   // generation-only cache settings are outside the input-count contract.

@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto'
+import { type OpenAI } from 'openai'
 import {
+  type CampaignBrief,
   type CampaignCreationRequest,
   type CampaignCreationStatus,
   type TurnFailureCode,
@@ -8,6 +10,9 @@ import { campaignProfiles, type OpenAiConfig } from '../ai/config.ts'
 import {
   CreationFailure,
   creationAbortReason,
+  describeCreationProviderFailure,
+  providerRequestId,
+  providerResponseId,
   type CreationDiagnostic,
 } from '../ai/creation-diagnostics.ts'
 import {
@@ -16,6 +21,11 @@ import {
 } from '../ai/responses.ts'
 import { type openCampaignStorage } from '../storage/campaign-storage.ts'
 import { type FundedWork, type JobAttempt } from '../storage/finance.ts'
+import {
+  backgroundLimits,
+  type BackgroundOwner,
+} from '../storage/background-generation.ts'
+import { isModel, usageSchema } from '../ai/pricing.ts'
 import { GameError } from './game-error.ts'
 import { initialWorld, stableId } from './model.ts'
 import {
@@ -29,6 +39,21 @@ import { type CampaignDefinition } from './campaign-definition.ts'
 const creationDeadlineMs = 420_000
 const creationLeaseMs = 20_000
 const creationRenewMs = 5_000
+
+function waitForPoll(delay: number, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    signal.throwIfAborted()
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', abort)
+      resolve()
+    }, delay)
+    const abort = () => {
+      clearTimeout(timer)
+      reject(signal.reason)
+    }
+    signal.addEventListener('abort', abort, { once: true })
+  })
+}
 
 export function createCampaignCreationService(
   getStorage: () => ReturnType<typeof openCampaignStorage>,
@@ -44,9 +69,415 @@ export function createCampaignCreationService(
   const shutdown = new AbortController()
   const running = new Set<Promise<void>>()
 
+  const backgroundEnabled =
+    !!provider &&
+    !(
+      options.aiTransport?.fetch &&
+      options.aiTransport.foregroundGeneratorFixture
+    )
+  let recoveryTimer: ReturnType<typeof setInterval> | undefined
+
+  async function publishOpening(
+    definition: CampaignDefinition,
+    scenario: ReturnType<typeof validatePlayableCampaign>,
+    language: CampaignBrief['language'],
+    work: FundedWork<JobAttempt>,
+    signal: AbortSignal,
+    checkDeadline: () => void,
+    complete: () => void,
+  ) {
+    const active = provider!
+    const storage = getStorage()
+    const { attempt } = work
+    const seed = {
+      ...scenario.seed,
+      id: attempt.campaignId,
+      scene: { title: definition.title, choices: [], blocks: [] },
+    }
+    const world = initialWorld(seed, true)
+    const intro = [definition.role, definition.premise].join(' ')
+    const narration = preparePublicNarration(
+      world,
+      [
+        {
+          id: stableId(attempt.campaignId, 'opening'),
+          visibility: 'required',
+          kind: 'description',
+          detail: intro,
+        },
+      ],
+      publicNarrativeContext(world, language),
+      seed.facts,
+      { definition },
+    )
+    checkDeadline()
+    const draft = await active.opening(
+      narration.input,
+      work,
+      storage.finance,
+      signal,
+    )
+    checkDeadline()
+    const { choices, choicePlans } = sceneChoices(world, scenario)
+    const blocks = narration.render(draft).blocks
+    checkDeadline()
+    storage.createCampaign(
+      {
+        ...seed,
+        scene: {
+          ...seed.scene,
+          blocks,
+          choices,
+        },
+        choicePlans,
+      },
+      definition,
+      complete,
+    )
+  }
+
+  function track(task: Promise<void>) {
+    running.add(task)
+    void task.then(
+      () => running.delete(task),
+      () => running.delete(task),
+    )
+  }
+
+  function observeBackground(
+    token: BackgroundOwner,
+    response: OpenAI.Responses.Response,
+    httpStatus: number,
+  ) {
+    const { background } = getStorage()
+    const { row } = background.get(token)
+    const { status, service_tier: tier, model } = response
+    const responseId = providerResponseId(response.id)
+    const terminal = [
+      'completed',
+      'failed',
+      'incomplete',
+      'cancelled',
+    ].includes(status ?? '')
+    const identity = responseId === row.response_id
+    const expected =
+      model === campaignProfiles.generate.model && tier === 'default'
+    const usage = usageSchema.safeParse(response.usage).data
+    const acceptedUsage = identity && terminal ? usage : undefined
+    const metadata = {
+      phase: 'generate' as const,
+      step: 'response' as const,
+      httpStatus,
+      requestId: row.request_id ?? undefined,
+      responseId: row.response_id ?? undefined,
+      terminal: identity && terminal,
+      usageReceived: !!acceptedUsage,
+    }
+    if (
+      identity &&
+      model === campaignProfiles.generate.model &&
+      (tier == null || tier === 'default') &&
+      (status === 'queued' || status === 'in_progress')
+    ) {
+      background.observe(token, status)
+      return true
+    }
+    let diagnostic: CreationDiagnostic | undefined
+    let candidate: CampaignDefinition | undefined
+    if (
+      identity &&
+      expected &&
+      terminal &&
+      acceptedUsage &&
+      acceptedUsage.input_tokens <= row.input_upper &&
+      acceptedUsage.output_tokens <= campaignProfiles.generate.output
+    ) {
+      try {
+        candidate = provider!.parseBackground(response)
+      } catch (error) {
+        diagnostic = describeCreationProviderFailure(
+          metadata,
+          shutdown.signal,
+          error,
+          status !== 'completed'
+            ? {
+                code:
+                  response.error?.code ?? response.incomplete_details?.reason,
+              }
+            : undefined,
+        )
+      }
+    }
+    if (!candidate && !diagnostic)
+      diagnostic = { ...metadata, reason: 'invalid_response' }
+    background.terminal(
+      token,
+      {
+        outcome: !identity
+          ? 'background_identity'
+          : terminal && status
+            ? status
+            : 'invalid_response',
+        terminal: identity && terminal,
+        latencyMs: Math.max(0, clock() - row.sent_at),
+        requestId: row.request_id ?? undefined,
+        responseId: row.response_id ?? undefined,
+        model:
+          identity && typeof model === 'string' && isModel(model)
+            ? model
+            : undefined,
+        tier:
+          identity &&
+          ['default', 'flex', 'priority', 'auto', 'scale'].includes(tier ?? '')
+            ? tier
+            : undefined,
+        usage: acceptedUsage,
+      },
+      diagnostic,
+      candidate,
+      !identity || !expected || !terminal,
+    )
+    return false
+  }
+
+  async function runBackground(
+    token: BackgroundOwner,
+    manual: boolean,
+    initial?: Awaited<
+      ReturnType<NonNullable<typeof provider>['prepareBackground']>
+    >,
+  ) {
+    const { background, finance, jobs } = getStorage()
+    const heartbeat = setInterval(() => {
+      try {
+        background.renew(token)
+      } catch {
+        abort.abort('lease_lost')
+      }
+    }, creationRenewMs)
+    const abort = new AbortController()
+    const signal = AbortSignal.any([shutdown.signal, abort.signal])
+    let phase: CreationDiagnostic['phase'] = 'generate'
+    let openingStarted = false
+    let openingTimer: ReturnType<typeof setTimeout> | undefined
+    try {
+      if (initial) {
+        const { row } = background.get(token)
+        const result = await provider!.backgroundPost(
+          initial.body,
+          row.operation_id,
+          signal,
+        )
+        const id = providerResponseId(result.data.id)
+        if (!id)
+          throw new CreationFailure('temporary', {
+            phase,
+            step: 'response',
+            reason: 'invalid_response',
+            httpStatus: result.response.status,
+            requestId: providerRequestId(result.request_id),
+          })
+        background.remember(token, id, providerRequestId(result.request_id))
+        observeBackground(token, result.data, result.response.status)
+      }
+      while (true) {
+        signal.throwIfAborted()
+        const state = jobs.creationStatus(token.id)
+        if (state?.status !== 'pending') return
+        const remote = background.get(token)
+        const { row } = remote
+        if (row.state === 'staged') {
+          const definition = remote.checkpoint ?? remote.candidate
+          if (!definition) throw new GameError('invalid_provider_response')
+          let scenario: ReturnType<typeof validatePlayableCampaign>
+          try {
+            scenario = validatePlayableCampaign(
+              row.campaign_id,
+              definition,
+              remote.brief.language,
+            )
+          } catch {
+            background.close(token, 'invalid_provider_response', {
+              phase,
+              step: 'validation',
+              reason: 'invalid_definition',
+            })
+            return
+          }
+          background.checkpoint(token, definition)
+          phase = 'opening'
+          const remaining = row.deadline_at - clock()
+          if (
+            !remote.work.reservations.length ||
+            remaining < config!.connectMs + 35_000
+          ) {
+            background.close(token, 'interrupted', {
+              phase,
+              step: 'response',
+              reason: 'job_deadline',
+            })
+            return
+          }
+          openingTimer = setTimeout(
+            () => abort.abort('job_deadline'),
+            remaining,
+          )
+          const checkDeadline = () => {
+            if (clock() >= row.deadline_at) abort.abort('job_deadline')
+            signal.throwIfAborted()
+            background.get(token)
+          }
+          openingStarted = true
+          await publishOpening(
+            definition,
+            scenario,
+            remote.brief.language,
+            remote.work,
+            signal,
+            checkDeadline,
+            () => background.close(token),
+          )
+          return
+        }
+        const now = clock()
+        const cutoff = manual ? row.recover_until : row.deadline_at
+        if (
+          now >= cutoff ||
+          (!manual && row.auto_polls >= backgroundLimits.automatic) ||
+          (manual && row.manual_polls >= backgroundLimits.manual)
+        ) {
+          background.park(token, true, {
+            phase,
+            step: 'response',
+            reason: 'job_deadline',
+          })
+          return
+        }
+        const nextPollAt = Math.max(row.next_poll_at, finance.retryAfter())
+        if (nextPollAt > now) {
+          await waitForPoll(Math.min(nextPollAt, cutoff) - now, signal)
+          continue
+        }
+        const poll = background.reserveGet(token, manual)
+        if (!poll) continue
+        const timeout = AbortSignal.timeout(poll.timeout)
+        const pollSignal = AbortSignal.any([signal, timeout])
+        try {
+          const result = await provider!.backgroundGet(
+            poll.id,
+            pollSignal,
+            poll.timeout,
+          )
+          observeBackground(token, result.data, result.response.status)
+        } catch (error) {
+          signal.throwIfAborted()
+          if (!(error instanceof CreationFailure)) throw error
+          const { diagnostic, restriction } = error
+          if (diagnostic.httpStatus === 404 || diagnostic.httpStatus === 410) {
+            background.terminal(
+              token,
+              {
+                outcome: 'background_unavailable',
+                terminal: false,
+                latencyMs: Math.max(0, clock() - row.sent_at),
+                responseId: poll.id,
+                requestId: row.request_id ?? undefined,
+              },
+              diagnostic,
+            )
+            return
+          }
+          if (diagnostic.httpStatus && diagnostic.httpStatus < 500) {
+            background.park(token, true, diagnostic, restriction)
+            return
+          }
+        }
+        if (manual) {
+          const current = jobs.creationStatus(token.id)
+          if (current?.status !== 'pending') return
+          if (background.get(token).row.state !== 'staged') {
+            background.park(token, true)
+            return
+          }
+        }
+      }
+    } catch (error) {
+      try {
+        const remote = background.get(token)
+        const providerFailure =
+          error instanceof CreationFailure ? error : undefined
+        const diagnostic =
+          providerFailure?.diagnostic ??
+          describeCreationProviderFailure(
+            { phase, step: 'response' },
+            signal,
+            error,
+          )
+        const code =
+          error instanceof GameError
+            ? error.code === 'input_unverified'
+              ? 'temporary'
+              : error.code
+            : 'interrupted'
+        if (remote.row.state === 'sending') {
+          background.terminal(
+            token,
+            {
+              outcome: code === 'provider_busy' ? code : diagnostic.reason,
+              terminal: false,
+              latencyMs: Math.max(0, clock() - remote.row.sent_at),
+              requestId: diagnostic.requestId,
+              block: providerFailure?.restriction?.block,
+              retryAfter: providerFailure?.restriction?.retryAfter,
+            },
+            diagnostic,
+          )
+        } else if (openingStarted) {
+          background.close(token, code, diagnostic)
+        } else {
+          background.park(token, manual, diagnostic)
+        }
+      } catch {
+        // Loss of lease leaves the newer owner or finance recovery in control.
+      }
+    } finally {
+      clearTimeout(openingTimer)
+      clearInterval(heartbeat)
+    }
+  }
+
+  function scanRecovery() {
+    const { background, finance } = getStorage()
+    if (background.needsExpiry()) finance.recover()
+    for (const { job_id: id } of background.recoverable()) {
+      const token = background.claim(id, false)
+      if (token) track(runBackground(token, false))
+    }
+  }
+
   return {
     status(key: string) {
       return getStorage().jobs.creationStatus(key)
+    },
+    startRecovery() {
+      if (!backgroundEnabled) return
+      scanRecovery()
+      recoveryTimer = setInterval(scanRecovery, 2000)
+      recoveryTimer.unref()
+    },
+    recover(id: string) {
+      const storage = getStorage()
+      const current = storage.jobs.creationStatus(id)
+      if (
+        backgroundEnabled &&
+        !shutdown.signal.aborted &&
+        current?.status === 'failed' &&
+        current.recovery === 'recover_background'
+      ) {
+        const token = storage.background.claim(id, true)
+        if (token) track(runBackground(token, true))
+      }
+      return storage.jobs.creationStatus(id)
     },
     submit(request: CampaignCreationRequest): CampaignCreationStatus {
       shutdown.signal.throwIfAborted()
@@ -94,6 +525,46 @@ export function createCampaignCreationService(
       }, creationRenewMs)
 
       async function execute() {
+        if (!checkpoint && backgroundEnabled) {
+          try {
+            const input = await active.prepareBackground(
+              { brief, variety: randomUUID() },
+              work,
+              storage.finance,
+              signal,
+            )
+            checkDeadline()
+            const token = storage.background.begin(
+              work,
+              input.digest,
+              input.inputUpper,
+              config!.budget,
+              endsAt,
+            )
+            clearTimeout(deadline)
+            clearInterval(heartbeat)
+            await runBackground(token, false, input)
+          } catch (error) {
+            const diagnostic =
+              error instanceof CreationFailure
+                ? error.diagnostic
+                : describeCreationProviderFailure(
+                    { phase: 'generate', step: 'count' },
+                    signal,
+                    error,
+                  )
+            const code =
+              error instanceof GameError && error.code !== 'input_unverified'
+                ? error.code
+                : 'temporary'
+            storage.jobs.fail(attempt, code, diagnostic)
+            storage.finance.releaseUnused(work)
+          } finally {
+            clearTimeout(deadline)
+            clearInterval(heartbeat)
+          }
+          return
+        }
         let phase: CreationDiagnostic['phase'] = checkpoint
           ? 'opening'
           : 'generate'
@@ -112,49 +583,13 @@ export function createCampaignCreationService(
           if (!checkpoint) storage.jobs.saveDefinition(attempt, definition)
 
           phase = 'opening'
-          const seed = {
-            ...scenario.seed,
-            id: attempt.campaignId,
-            scene: { title: definition.title, choices: [], blocks: [] },
-          }
-          const world = initialWorld(seed, true)
-          const intro = [definition.role, definition.premise].join(' ')
-          const narration = preparePublicNarration(
-            world,
-            [
-              {
-                id: stableId(attempt.campaignId, 'opening'),
-                visibility: 'required',
-                kind: 'description',
-                detail: intro,
-              },
-            ],
-            publicNarrativeContext(world, brief.language),
-            seed.facts,
-            { definition },
-          )
-          checkDeadline()
-          const draft = await active.opening(
-            narration.input,
-            work,
-            storage.finance,
-            signal,
-          )
-          checkDeadline()
-          const { choices, choicePlans } = sceneChoices(world, scenario)
-          const blocks = narration.render(draft).blocks
-          checkDeadline()
-          storage.createCampaign(
-            {
-              ...seed,
-              scene: {
-                ...seed.scene,
-                blocks,
-                choices,
-              },
-              choicePlans,
-            },
+          await publishOpening(
             definition,
+            scenario,
+            brief.language,
+            work,
+            signal,
+            checkDeadline,
             () => storage.jobs.completeCreation(attempt),
           )
         } catch (error) {
@@ -198,15 +633,11 @@ export function createCampaignCreationService(
         }
       }
 
-      const task = execute()
-      running.add(task)
-      void task.then(
-        () => running.delete(task),
-        () => running.delete(task),
-      )
+      track(execute())
       return { status: 'pending', stage: checkpoint ? 'opening' : 'generating' }
     },
     async stop() {
+      clearInterval(recoveryTimer)
       shutdown.abort('server_shutdown')
       await Promise.allSettled(running)
     },

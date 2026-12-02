@@ -9,6 +9,7 @@ import {
   describeCreationProviderFailure,
   providerRequestId,
   providerResponseId,
+  type ProviderRestriction,
 } from './creation-diagnostics.ts'
 import {
   type FundedWork,
@@ -20,11 +21,13 @@ import {
 import {
   campaignProfiles,
   type OperationPhase,
+  type ModelProfile,
   type OpenAiConfig,
 } from './config.ts'
 import { campaignDefinitionSchema } from '../game/campaign-definition.ts'
 import { tariffs, tariffVersion, usageSchema } from './pricing.ts'
 import {
+  backgroundRequest,
   intentWire,
   directorWire,
   narrationWire,
@@ -34,7 +37,7 @@ import {
   type InterpretInput,
   type DirectorInput,
   type NarrateInput,
-  type ResponsesRequest,
+  type AttestedRequest,
 } from './wire.ts'
 
 const attestation = z.strictObject({
@@ -44,7 +47,7 @@ const attestation = z.strictObject({
 })
 type Fetch = NonNullable<ConstructorParameters<typeof OpenAI>[0]>['fetch']
 export type InputVerifier = (
-  request: ResponsesRequest,
+  request: AttestedRequest,
   signal: AbortSignal,
   observe?: (metadata: { httpStatus: number; requestId?: string }) => void,
 ) => Promise<number | undefined>
@@ -52,6 +55,7 @@ export type AiTransportOptions = {
   fetch?: Fetch
   verify?: InputVerifier
   requireKnownCharges?: boolean
+  foregroundGeneratorFixture?: boolean
 }
 
 export function readVerifiedCounts(path: string | undefined) {
@@ -87,6 +91,38 @@ function retryTime(value: string | null | undefined) {
     ? now + seconds * 1000
     : Date.parse(value)
   return Number.isSafeInteger(time) && time > now ? time : undefined
+}
+
+function providerRestriction(error: unknown): ProviderRestriction | undefined {
+  if (!(error instanceof OpenAI.APIError)) return
+  if (error.status === 401 || error.status === 403)
+    return { code: 'provider_auth', block: 'provider_auth' }
+  if (error.status !== 429) return
+  const retryAfter =
+    retryTime(error.headers?.get('retry-after')) ?? Date.now() + 1000
+  if (
+    error.code === 'insufficient_quota' ||
+    error.code === 'billing_hard_limit_reached'
+  )
+    return { code: 'provider_auth', block: 'provider_auth', retryAfter }
+  return { code: 'provider_busy', retryAfter }
+}
+
+function backgroundFailure(
+  error: unknown,
+  signal: AbortSignal,
+  responseId?: string,
+) {
+  const restriction = providerRestriction(error)
+  return new CreationFailure(
+    restriction?.code ?? 'temporary',
+    describeCreationProviderFailure(
+      { phase: 'generate', step: 'response', responseId },
+      signal,
+      error,
+    ),
+    restriction,
+  )
 }
 
 type ModelOutput = { type: 'text' | 'refusal'; text: string }[]
@@ -179,47 +215,16 @@ export function createOpenAiProvider(
   const verify =
     options.verify ??
     (config.countTerms ? createCountVerifier(client) : undefined)
-  async function send(
+  async function verifyInput(
+    body: AttestedRequest,
+    digest: string,
     phase: OperationPhase,
-    input: Parameters<typeof responsesRequest>[2],
+    profile: ModelProfile,
     turn: FundedWork,
     finance: ReturnType<typeof createFinance>,
     signal: AbortSignal,
-    capture?: CaptureOutput,
-  ): Promise<unknown> {
-    const creationPhase =
-      'jobId' in turn.attempt &&
-      turn.attempt.kind === 'creation' &&
-      (phase === 'generate' || phase === 'opening')
-        ? phase
-        : undefined
-    const profile =
-      phase === 'interpret' || phase === 'narrate'
-        ? config.profiles[phase]
-        : campaignProfiles[phase]
-    const callMs =
-      phase === 'generate'
-        ? 300_000
-        : phase === 'opening'
-          ? 35_000
-          : config.callMs
-    const idleMs =
-      phase === 'generate'
-        ? 90_000
-        : phase === 'opening'
-          ? 20_000
-          : config.idleMs
-    const body = responsesRequest(phase, profile, input)
-    const digest = requestDigest(body)
-    if (
-      Buffer.byteLength(JSON.stringify(body)) >
-      (phase === 'generate' ? 65_536 : 24_000)
-    )
-      throw new GameError('input_limit')
-    if ('turnId' in turn.attempt && config.budget.work) {
-      while (finance.waitingForDirector(config.budget))
-        await pause(25, undefined, { signal })
-    }
+    creationPhase?: 'generate' | 'opening',
+  ) {
     let verified = counts?.[digest]
     if (verified === undefined && verify) {
       if (signal.aborted) throw new GameError('temporary')
@@ -287,6 +292,60 @@ export function createOpenAiProvider(
       )
     if (signal.aborted) throw new GameError('temporary')
 
+    return inputUpper
+  }
+
+  async function send(
+    phase: OperationPhase,
+    input: Parameters<typeof responsesRequest>[2],
+    turn: FundedWork,
+    finance: ReturnType<typeof createFinance>,
+    signal: AbortSignal,
+    capture?: CaptureOutput,
+  ): Promise<unknown> {
+    const creationPhase =
+      'jobId' in turn.attempt &&
+      turn.attempt.kind === 'creation' &&
+      (phase === 'generate' || phase === 'opening')
+        ? phase
+        : undefined
+    const profile =
+      phase === 'interpret' || phase === 'narrate'
+        ? config.profiles[phase]
+        : campaignProfiles[phase]
+    const callMs =
+      phase === 'generate'
+        ? 300_000
+        : phase === 'opening'
+          ? 35_000
+          : config.callMs
+    const idleMs =
+      phase === 'generate'
+        ? 90_000
+        : phase === 'opening'
+          ? 20_000
+          : config.idleMs
+    const body = responsesRequest(phase, profile, input)
+    const digest = requestDigest(body)
+    if (
+      Buffer.byteLength(JSON.stringify(body)) >
+      (phase === 'generate' ? 65_536 : 24_000)
+    )
+      throw new GameError('input_limit')
+    if ('turnId' in turn.attempt && config.budget.work) {
+      while (finance.waitingForDirector(config.budget))
+        await pause(25, undefined, { signal })
+    }
+    const inputUpper = await verifyInput(
+      body,
+      digest,
+      phase,
+      profile,
+      turn,
+      finance,
+      signal,
+      creationPhase,
+    )
     const operationId = finance.dispatch(
       turn,
       phase,
@@ -438,21 +497,12 @@ export function createOpenAiProvider(
         report.requestId ??= creationPhase
           ? providerRequestId(error.requestID)
           : (error.requestID ?? undefined)
-        if (error.status === 401 || error.status === 403) {
+        const restriction = providerRestriction(error)
+        if (restriction) {
           report.terminal = true
-          report.block = 'provider_auth'
-          failure = new GameError('provider_auth')
-        } else if (error.status === 429) {
-          report.terminal = true
-          report.retryAfter =
-            retryTime(error.headers?.get('retry-after')) ?? Date.now() + 1000
-          if (
-            error.code === 'insufficient_quota' ||
-            error.code === 'billing_hard_limit_reached'
-          ) {
-            report.block = 'provider_auth'
-            failure = new GameError('provider_auth')
-          } else failure = new GameError('provider_busy')
+          report.block = restriction.block
+          report.retryAfter = restriction.retryAfter
+          failure = new GameError(restriction.code)
         }
       }
       failure ??= new GameError('temporary')
@@ -474,6 +524,66 @@ export function createOpenAiProvider(
   }
 
   return {
+    async prepareBackground(
+      input: Parameters<typeof backgroundRequest>[1],
+      work: FundedWork<JobAttempt>,
+      finance: ReturnType<typeof createFinance>,
+      signal: AbortSignal,
+    ) {
+      const body = backgroundRequest(campaignProfiles.generate, input)
+      if (Buffer.byteLength(JSON.stringify(body)) > 65_536)
+        throw new GameError('input_limit')
+      const digest = requestDigest(body)
+      const inputUpper = await verifyInput(
+        body,
+        digest,
+        'generate',
+        campaignProfiles.generate,
+        work,
+        finance,
+        signal,
+        'generate',
+      )
+      return { body, digest, inputUpper }
+    },
+    async backgroundPost(
+      body: ReturnType<typeof backgroundRequest>,
+      id: string,
+      signal: AbortSignal,
+    ) {
+      const timeout = new AbortController()
+      const timer = setTimeout(
+        () => timeout.abort('connect_timeout'),
+        config.connectMs,
+      )
+      const upstream = AbortSignal.any([signal, timeout.signal])
+      try {
+        return await client.responses
+          .create(body, {
+            signal: upstream,
+            timeout: config.connectMs,
+            maxRetries: 0,
+            headers: { 'X-Client-Request-Id': id },
+          })
+          .withResponse()
+      } catch (error) {
+        throw backgroundFailure(error, upstream)
+      } finally {
+        clearTimeout(timer)
+      }
+    },
+    async backgroundGet(id: string, signal: AbortSignal, timeout: number) {
+      try {
+        return await client.responses
+          .retrieve(id, { stream: false }, { signal, timeout, maxRetries: 0 })
+          .withResponse()
+      } catch (error) {
+        throw backgroundFailure(error, signal, id)
+      }
+    },
+    parseBackground(response: OpenAI.Responses.Response) {
+      return campaignDefinitionSchema.parse(readFinal(response, 'generate'))
+    },
     async interpret(
       input: InterpretInput,
       turn: FundedTurn,

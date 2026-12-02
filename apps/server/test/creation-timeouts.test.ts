@@ -174,7 +174,7 @@ it('keeps a lease and one provider call across a healthy 200-second stream, dupl
   })
   app = buildApp(creatorEnvironment, {
     databasePath,
-    aiTransport: { fetch: transport.fetch },
+    aiTransport: { fetch: transport.fetch, foregroundGeneratorFixture: true },
   })
   const key = randomUUID()
   expect((await start(key)).statusCode).toBe(202)
@@ -241,7 +241,7 @@ it.each([
     app = buildApp(creatorEnvironment, {
       databasePath,
       clock: () => Date.now() + jump,
-      aiTransport: { fetch: transport.fetch },
+      aiTransport: { fetch: transport.fetch, foregroundGeneratorFixture: true },
     })
     const key = randomUUID()
     expect((await start(key)).statusCode).toBe(202)
@@ -332,7 +332,7 @@ it.each(['http_error', 'provider_terminal'] as const)(
     })
     app = buildApp(creatorEnvironment, {
       databasePath,
-      aiTransport: { fetch: transport.fetch },
+      aiTransport: { fetch: transport.fetch, foregroundGeneratorFixture: true },
     })
     const key = randomUUID()
     expect((await start(key)).statusCode).toBe(202)
@@ -368,7 +368,7 @@ it('keeps the validated checkpoint and resumes only an unsent scene after a coun
   })
   app = buildApp(creatorEnvironment, {
     databasePath,
-    aiTransport: { fetch: first.fetch },
+    aiTransport: { fetch: first.fetch, foregroundGeneratorFixture: true },
   })
   const key = randomUUID()
   expect((await start(key)).statusCode).toBe(202)
@@ -399,7 +399,7 @@ it('keeps the validated checkpoint and resumes only an unsent scene after a coun
   const next = offlineCampaignTransport()
   app = buildApp(creatorEnvironment, {
     databasePath,
-    aiTransport: { fetch: next.fetch },
+    aiTransport: { fetch: next.fetch, foregroundGeneratorFixture: true },
   })
   expect(await status(key)).toMatchObject({ recovery: 'resume_opening' })
   expect(next.calls).toEqual([])
@@ -424,7 +424,7 @@ it('records shutdown and suppresses duplicate paid work after restart', async ()
   })
   app = buildApp(creatorEnvironment, {
     databasePath,
-    aiTransport: { fetch: first.fetch },
+    aiTransport: { fetch: first.fetch, foregroundGeneratorFixture: true },
   })
   const key = randomUUID()
   expect((await start(key)).statusCode).toBe(202)
@@ -433,7 +433,7 @@ it('records shutdown and suppresses duplicate paid work after restart', async ()
   const next = offlineCampaignTransport()
   app = buildApp(creatorEnvironment, {
     databasePath,
-    aiTransport: { fetch: next.fetch },
+    aiTransport: { fetch: next.fetch, foregroundGeneratorFixture: true },
   })
   const failed = await status(key)
   expect(failed).toMatchObject({
@@ -465,7 +465,7 @@ it('drops malformed count data from the audit and offers safe resubmission befor
   })
   app = buildApp(creatorEnvironment, {
     databasePath,
-    aiTransport: { fetch: transport.fetch },
+    aiTransport: { fetch: transport.fetch, foregroundGeneratorFixture: true },
   })
   const key = randomUUID()
   expect((await start(key)).statusCode).toBe(202)

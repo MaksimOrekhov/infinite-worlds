@@ -34,18 +34,24 @@ function describeCreationFailure(
   result: Extract<CampaignCreationStatus, { status: 'failed' }>,
 ) {
   const { diagnostic, recovery } = result
-  const description = diagnostic
-    ? [
-        diagnostic.phase === 'generate'
-          ? 'Генерация мира.'
-          : 'Стартовая сцена.',
-        diagnostic.step === 'count' ? 'Подсчёт входных токенов.' : '',
-        failureMessages[diagnostic.reason],
-      ]
-        .filter(Boolean)
-        .join(' ')
-    : describeError(new RequestError(result.error))
+  const description =
+    result.error.code === 'provider_busy'
+      ? 'OpenAI ограничил частоту запросов.'
+      : diagnostic
+        ? [
+            diagnostic.phase === 'generate'
+              ? 'Генерация мира.'
+              : 'Стартовая сцена.',
+            diagnostic.step === 'count' ? 'Подсчёт входных токенов.' : '',
+            failureMessages[diagnostic.reason],
+          ]
+            .filter(Boolean)
+            .join(' ')
+        : describeError(new RequestError(result.error))
   const action = {
+    recover_background: 'Можно проверить результат уже отправленной генерации.',
+    edit_reserved:
+      'Полный резерв по этой попытке остаётся в бюджете до сверки. Можно вернуться к сохранённой анкете.',
     reconcile: 'Начисление нужно сверить. Повтор пока заблокирован.',
     resume_opening: 'Мир сохранён. Можно продолжить со стартовой сцены.',
     resubmit: 'Генерация не была отправлена. Можно отправить ту же анкету.',
@@ -125,12 +131,15 @@ export function useCampaignCreation(
   const canEdit = computed(
     () =>
       status.value?.status === 'failed' &&
-      status.value.recovery !== 'reconcile',
+      status.value.recovery !== 'reconcile' &&
+      status.value.recovery !== 'recover_background',
   )
   const retryLabel = computed(() => {
     if (missing.value) return 'Повторить подготовку'
-    if (status.value?.status !== 'failed' || !status.value.error.retryable)
-      return ''
+    if (status.value?.status !== 'failed') return ''
+    if (status.value.recovery === 'recover_background')
+      return 'Проверить результат генерации'
+    if (!status.value.error.retryable) return ''
     return status.value.recovery === 'resume_opening'
       ? 'Продолжить со стартовой сцены'
       : 'Повторить подготовку'
@@ -146,9 +155,19 @@ export function useCampaignCreation(
     error.value = ''
     missing.value = false
     try {
-      status.value = submit
-        ? await campaignCreationApi.submit(request, signal)
-        : await campaignCreationApi.status(request.idempotencyKey, signal)
+      if (
+        submit &&
+        status.value?.status === 'failed' &&
+        status.value.recovery === 'recover_background'
+      )
+        status.value = await campaignCreationApi.recover(
+          request.idempotencyKey,
+          signal,
+        )
+      else
+        status.value = submit
+          ? await campaignCreationApi.submit(request, signal)
+          : await campaignCreationApi.status(request.idempotencyKey, signal)
       while (status.value.status === 'pending' && !signal.aborted) {
         await new Promise((resolve) => setTimeout(resolve, 1000))
         if (signal.aborted) return
@@ -196,6 +215,7 @@ export function useCampaignCreation(
   }
   function edit() {
     if (busy.value || !canEdit.value) return
+    write(draftKey, brief.value)
     active.value = undefined
     status.value = undefined
     error.value = ''
