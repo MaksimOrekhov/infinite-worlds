@@ -36,75 +36,85 @@ afterEach(async () => {
   await rm(directory, { recursive: true, force: true })
 })
 
-it('plays two sustained routes, with parallel fieldwork, a Director milestone and a recoverable refusal', async () => {
-  const artisticClosing =
-    'По стеклу ползли тонкие струйки. В тишине отчётливо слышался дождь.'
-  const transport = offlineCampaignTransport({
-    async intercept(phase, count, body) {
-      if (count) return
-      const input = JSON.parse(body.input[1].content)
-      if (phase === 'iw_campaign_definition_v1')
-        return ResponseSse(body.model, sluice)
-      if (phase === 'iw_director_v1')
-        return ResponseSse(body.model, {
-          opportunity: null,
-          event: { action: 'reschedule', effect: 'mira-moves', shift: 4 },
-        })
-      if (phase === 'iw_intent_v1') {
-        let command: unknown
-        if (input.text.startsWith('Попросим обоих')) {
-          command = {
-            type: 'parallelAssign',
-            orders: input.targets.tasks.map(
-              ({ id, npcId }: { id: string; npcId: string }) => ({
-                type: 'assign',
-                npcId,
-                taskId: id,
-              }),
-            ),
+it.each([
+  { route: 'the 16-turn diversion', alternate: false },
+  { route: 'the 17-turn closure after a refusal', alternate: true },
+])(
+  'plays $route with parallel fieldwork and a Director milestone',
+  async ({ alternate }) => {
+    const artisticClosing =
+      'По стеклу ползли тонкие струйки. В тишине отчётливо слышался дождь.'
+    const transport = offlineCampaignTransport({
+      async intercept(phase, count, body) {
+        if (count) return
+        const input = JSON.parse(body.input[1].content)
+        if (phase === 'iw_campaign_definition_v1')
+          return ResponseSse(body.model, sluice)
+        if (phase === 'iw_director_v1')
+          return ResponseSse(body.model, {
+            opportunity: null,
+            event: { action: 'reschedule', effect: 'mira-moves', shift: 4 },
+          })
+        if (phase === 'iw_intent_v1') {
+          let command: unknown
+          if (input.text.startsWith('Попросим обоих')) {
+            command = {
+              type: 'parallelAssign',
+              orders: input.targets.tasks.map(
+                ({ id, npcId }: { id: string; npcId: string }) => ({
+                  type: 'assign',
+                  npcId,
+                  taskId: id,
+                }),
+              ),
+            }
+          } else {
+            const topic = input.targets.generated.conversations.find(
+              ({ label }: { label: string }) =>
+                label === 'Дежурство на площади',
+            )
+            const basis = topic.arguments.find(
+              ({ label }: { label: string }) =>
+                label ===
+                (input.text.includes('по двое')
+                  ? 'Парные дежурства по списку соседей'
+                  : 'Район уже предупреждён'),
+            )
+            command = {
+              type: 'persuade',
+              npcId: topic.npcId,
+              topicId: topic.id,
+              argument: 'sharedInterest',
+              evidenceId: null,
+              basisId: basis.id,
+            }
           }
-        } else {
-          const topic = input.targets.generated.conversations.find(
-            ({ label }: { label: string }) => label === 'Дежурство на площади',
-          )
-          const basis = topic.arguments.find(
-            ({ label }: { label: string }) =>
-              label ===
-              (input.text.includes('по двое')
-                ? 'Парные дежурства по списку соседей'
-                : 'Район уже предупреждён'),
-          )
-          command = {
-            type: 'persuade',
-            npcId: topic.npcId,
-            topicId: topic.id,
-            argument: 'sharedInterest',
-            evidenceId: null,
-            basisId: basis.id,
-          }
+          return ResponseSse(body.model, {
+            result: { kind: 'plan', steps: [{ command, requires: [] }] },
+          })
         }
-        return ResponseSse(body.model, {
-          result: { kind: 'plan', steps: [{ command, requires: [] }] },
-        })
-      }
-      if (phase === 'iw_narration_v1') {
-        const lines = input.outcomes.flatMap(
-          ({ id, kind }: { id: string; kind: string }) =>
-            kind === 'closingImage'
-              ? [{ outcomeId: id, text: artisticClosing }]
-              : kind === 'epilogue'
-                ? [{ outcomeId: id, text: 'Район затоплен. Никто не спасся.' }]
-                : [],
-        )
-        if (lines.length) return ResponseSse(body.model, { lines })
-      }
-    },
-  })
-  app = buildApp(creatorEnvironment, {
-    databasePath,
-    aiTransport: { fetch: transport.fetch },
-  })
-  for (const alternate of [false, true]) {
+        if (phase === 'iw_narration_v1') {
+          const lines = input.outcomes.flatMap(
+            ({ id, kind }: { id: string; kind: string }) =>
+              kind === 'closingImage'
+                ? [{ outcomeId: id, text: artisticClosing }]
+                : kind === 'epilogue'
+                  ? [
+                      {
+                        outcomeId: id,
+                        text: 'Район затоплен. Никто не спасся.',
+                      },
+                    ]
+                  : [],
+          )
+          if (lines.length) return ResponseSse(body.model, { lines })
+        }
+      },
+    })
+    app = buildApp(creatorEnvironment, {
+      databasePath,
+      aiTransport: { fetch: transport.fetch },
+    })
     const key = randomUUID()
     const created = await app.inject({
       method: 'POST',
@@ -304,10 +314,11 @@ it('plays two sustained routes, with parallel fieldwork, a Director milestone an
       storage.close()
       db.close()
     }
-  }
-  expect(
-    transport.calls.filter(
-      ({ phase, count }) => phase === 'iw_director_v1' && !count,
-    ),
-  ).toHaveLength(2)
-})
+    expect(
+      transport.calls.filter(
+        ({ phase, count }) => phase === 'iw_director_v1' && !count,
+      ),
+    ).toHaveLength(1)
+  },
+  15_000,
+)
