@@ -82,11 +82,11 @@ watch(
             роли в этом мире.
           </p>
         </header>
-        <div class="constructor-layout">
-          <form
-            class="editor cinematic-enter"
-            @submit.prevent="submit"
-          >
+        <form
+          class="constructor-layout"
+          @submit.prevent="submit"
+        >
+          <div class="editor cinematic-enter">
             <fieldset class="presets">
               <legend>Отправная точка</legend>
               <div class="preset-options">
@@ -115,6 +115,31 @@ watch(
             >
               {{ error }}
             </p>
+          </div>
+          <div class="brief-rail cinematic-enter">
+            <aside
+              class="brief-preview"
+              :data-art="art"
+              aria-labelledby="preview-title"
+            >
+              <div class="brief-illustration">
+                <Transition name="sigil">
+                  <CreationSigil
+                    :key="art"
+                    :art="art"
+                  />
+                </Transition>
+              </div>
+              <div class="brief-summary">
+                <p class="cinematic-kicker">Ваш замысел</p>
+                <h2 id="preview-title">{{ brief.setting || 'Ваш мир' }}</h2>
+                <p>
+                  {{ brief.genre || 'Жанр' }} ·
+                  {{ brief.atmosphere || 'Атмосфера' }}
+                </p>
+                <p>{{ brief.role || 'Роль игрока' }}</p>
+              </div>
+            </aside>
             <div class="form-actions">
               <button
                 type="submit"
@@ -139,31 +164,8 @@ watch(
                 Удиви меня
               </button>
             </div>
-          </form>
-          <aside
-            class="brief-preview cinematic-enter"
-            :data-art="art"
-            aria-labelledby="preview-title"
-          >
-            <div class="brief-illustration">
-              <Transition name="sigil">
-                <CreationSigil
-                  :key="art"
-                  :art="art"
-                />
-              </Transition>
-            </div>
-            <div class="brief-summary">
-              <p class="cinematic-kicker">Ваш замысел</p>
-              <h2 id="preview-title">{{ brief.setting || 'Ваш мир' }}</h2>
-              <p>
-                {{ brief.genre || 'Жанр' }} ·
-                {{ brief.atmosphere || 'Атмосфера' }}
-              </p>
-              <p>{{ brief.role || 'Роль игрока' }}</p>
-            </div>
-          </aside>
-        </div>
+          </div>
+        </form>
 
         <div class="demos-link">
           <RouterLink
@@ -325,6 +327,12 @@ watch(
   border: 1px solid var(--film-line);
   background: var(--film-panel);
 }
+.brief-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-width: 0;
+}
 .brief-illustration {
   min-height: clamp(8rem, 18vw, 16rem);
   display: grid;
@@ -391,6 +399,9 @@ watch(
 .form-actions button {
   min-width: 0;
 }
+.form-actions [data-kind='primary'] {
+  flex: 1;
+}
 .constructor-error {
   border-inline-start: 2px solid var(--film-accent);
   padding-inline-start: 0.65rem;
@@ -423,6 +434,9 @@ watch(
   .brief-preview {
     display: grid;
     grid-template-columns: minmax(5rem, 0.68fr) minmax(0, 1fr);
+  }
+  .brief-rail {
+    flex-direction: column-reverse;
   }
   .brief-illustration {
     min-height: 6rem;
