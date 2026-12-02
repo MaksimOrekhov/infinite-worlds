@@ -31,6 +31,7 @@ import {
 import { openMigratedDatabase, resolveDatabasePath } from './database.ts'
 import { StorageError, storageOperation } from './errors.ts'
 import { createFinance } from './finance.ts'
+import { createCampaignJobs } from './campaign-jobs.ts'
 import {
   campaignDefinitionSchema,
   checkDefinitionReferences,
@@ -147,6 +148,7 @@ export function openCampaignStorage(
 
   return {
     finance: createFinance(sqlite, clock),
+    jobs: createCampaignJobs(sqlite, clock),
     close() {
       sqlite.close()
     },
@@ -154,6 +156,7 @@ export function openCampaignStorage(
     createCampaign(
       input: CampaignSeed | GeneratedSeed,
       definition?: CampaignDefinition,
+      published?: () => void,
     ) {
       return storageOperation(() => {
         const generated =
@@ -272,6 +275,7 @@ export function openCampaignStorage(
             if (!campaign) {
               throw new StorageError('unavailable')
             }
+            published?.()
             return campaign
           },
           { behavior: 'immediate' },

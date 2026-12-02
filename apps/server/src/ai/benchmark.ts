@@ -12,6 +12,7 @@ import {
 import { maximumCost, tariffVersion } from './pricing.ts'
 import { requestDigest, responsesRequest, tokenCountRequest } from './wire.ts'
 import { openCampaignStorage } from '../storage/campaign-storage.ts'
+import { type FundedTurn } from '../storage/finance.ts'
 import {
   migrateDatabase,
   openMigratedDatabase,
@@ -195,7 +196,7 @@ export async function runBenchmark(
           text: `${sample.id} ${sample.model} ${sample.phase}`,
         },
       }
-      let funded: ReturnType<typeof storage.finance.reserve> | undefined
+      let funded: FundedTurn | undefined
       const turn = storage.reserveTurn(
         id,
         request,

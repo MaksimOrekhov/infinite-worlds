@@ -1,5 +1,6 @@
 import {
   campaignErrorSchema,
+  campaignCreationStatusSchema,
   clientCampaignListSchema,
   clientCampaignViewSchema,
   clientJournalSchema,
@@ -9,6 +10,7 @@ import {
   turnProgressSchema,
   type TurnProgress,
   type CampaignError,
+  type CampaignCreationRequest,
   type ScenarioKey,
   type TurnRequest,
 } from '@infinite-worlds/contracts'
@@ -132,6 +134,20 @@ export const campaignApi = {
       `/${encodeURIComponent(id)}/turns/${encodeURIComponent(key)}`,
       clientTurnStatusSchema,
       signal,
+    ),
+}
+
+const creations = '/api/campaign-creations'
+export const campaignCreationApi = {
+  submit: (creation: CampaignCreationRequest, signal: AbortSignal) =>
+    request('', campaignCreationStatusSchema, signal, creation, creations),
+  status: (key: string, signal: AbortSignal) =>
+    request(
+      '/' + encodeURIComponent(key),
+      campaignCreationStatusSchema,
+      signal,
+      undefined,
+      creations,
     ),
 }
 

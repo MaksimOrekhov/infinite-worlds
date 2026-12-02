@@ -297,4 +297,54 @@ export function checkDefinitionReferences(definition: CampaignDefinition) {
     has(markers, opportunity.settles)
   }
   for (const witness of definition.witnesses) has(endings, witness.ending)
+  const normalize = (value: string) =>
+    value.normalize('NFC').trim().toLowerCase()
+  const hidden = [
+    ...definition.facts
+      .filter(({ initiallyKnown }) => !initiallyKnown)
+      .flatMap(({ statement, disclosure }) => [statement, disclosure]),
+    ...definition.npcs
+      .filter(({ visible }) => !visible)
+      .map(({ name }) => name),
+    ...definition.locations
+      .filter(({ visible }) => !visible)
+      .map(({ name }) => name),
+  ]
+    .map(normalize)
+    .filter((value) => value.length >= 3)
+  const published = [
+    definition.title,
+    definition.role,
+    definition.premise,
+    ...definition.locations
+      .filter(({ visible }) => visible)
+      .flatMap(({ name, publicDescription }) => [name, publicDescription]),
+    ...definition.npcs
+      .filter(({ visible }) => visible)
+      .flatMap(({ name, voice, demeanor }) => [name, voice, demeanor]),
+    ...definition.conversations.flatMap(
+      ({ label, situation, counter, terms, accepts, refuses }) => [
+        label,
+        situation,
+        counter,
+        terms,
+        accepts,
+        refuses,
+      ],
+    ),
+    ...definition.opportunities.map(({ label }) => label),
+    ...definition.threads.map(({ consequences }) => consequences),
+    ...definition.endings.flatMap(({ title, consequence }) => [
+      title,
+      consequence,
+    ]),
+  ]
+  if (
+    published.some(
+      (value) =>
+        /[<>]|(?:https?:\/\/|javascript:|data:)/iu.test(value) ||
+        hidden.some((secret) => normalize(value).includes(secret)),
+    )
+  )
+    throw new Error('Public text contains a private phrase or markup')
 }

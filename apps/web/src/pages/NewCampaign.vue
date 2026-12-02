@@ -6,6 +6,7 @@ import { RouterLink, useRouter } from 'vue-router'
 import { campaignApi, describeError } from '../api/campaigns'
 import WorldAtlas from '../components/WorldAtlas.vue'
 import WorldMark from '../components/WorldMark.vue'
+import CampaignCreator from '../components/game/CampaignCreator.vue'
 
 const choices = [
   {
@@ -60,6 +61,8 @@ async function create() {
     </header>
     <main>
       <h1>Новое приключение</h1>
+      <CampaignCreator />
+      <h2>Демонстрационные кампании</h2>
       <form
         class="scenario-form"
         @submit.prevent="create"

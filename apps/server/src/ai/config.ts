@@ -2,6 +2,8 @@ import { z } from 'zod'
 import { isModel, tariffs, tariffVersion, type ModelId } from './pricing.ts'
 
 export type AiPhase = 'interpret' | 'narrate'
+export type CampaignPhase = 'generate' | 'opening' | 'direct'
+export type OperationPhase = AiPhase | CampaignPhase
 export type ModelProfile = {
   model: ModelId
   effort: 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
@@ -15,6 +17,7 @@ export type BudgetPolicy = {
   application: bigint
   maxAttempts: number
   concurrency: number
+  work?: Record<CampaignPhase | 'creation' | 'director', bigint>
 }
 export type OpenAiConfig = {
   mode: 'openai'
@@ -42,6 +45,16 @@ const effort = z
   .enum(['none', 'low', 'medium', 'high', 'xhigh', 'max'])
   .default('low')
 const model = z.string().refine(isModel)
+export const campaignProfiles = {
+  generate: {
+    model: 'gpt-6.2-sol',
+    effort: 'medium',
+    input: 8192,
+    output: 8192,
+  },
+  opening: { model: 'gpt-6.2-sol', effort: 'low', input: 4096, output: 2048 },
+  direct: { model: 'gpt-6.2-sol', effort: 'low', input: 4096, output: 1536 },
+} as const satisfies Record<CampaignPhase, ModelProfile>
 const openAi = z.object({
   OPENAI_API_KEY: z.string().trim().min(1),
   IW_OPENAI_TARIFF: z.literal(tariffVersion),
@@ -64,6 +77,11 @@ const openAi = z.object({
   IW_OPENAI_TURN_NANOUSD: money,
   IW_OPENAI_CAMPAIGN_NANOUSD: money,
   IW_OPENAI_APPLICATION_NANOUSD: money,
+  IW_OPENAI_GENERATOR_REQUEST_NANOUSD: money.optional(),
+  IW_OPENAI_OPENING_REQUEST_NANOUSD: money.optional(),
+  IW_OPENAI_DIRECTOR_REQUEST_NANOUSD: money.optional(),
+  IW_OPENAI_CREATION_NANOUSD: money.optional(),
+  IW_OPENAI_DIRECTOR_NANOUSD: money.optional(),
   IW_OPENAI_TOKEN_COUNT_TERMS: z.string().trim().min(8).max(500).optional(),
   IW_OPENAI_TOKEN_COUNT_POLICY: z.literal('verified-free').optional(),
   IW_OPENAI_VERIFIED_COUNTS_FILE: z.string().min(1).optional(),
@@ -118,6 +136,19 @@ export function loadAiConfig(env: NodeJS.ProcessEnv): AiConfig {
   if (options.IW_OPENAI_RENEW_MS >= options.IW_OPENAI_LEASE_MS) {
     throw new Error('OpenAI lease heartbeat must be shorter than its lease')
   }
+  const [generate, opening, direct, creation, director] = [
+    options.IW_OPENAI_GENERATOR_REQUEST_NANOUSD,
+    options.IW_OPENAI_OPENING_REQUEST_NANOUSD,
+    options.IW_OPENAI_DIRECTOR_REQUEST_NANOUSD,
+    options.IW_OPENAI_CREATION_NANOUSD,
+    options.IW_OPENAI_DIRECTOR_NANOUSD,
+  ]
+  const work =
+    generate && opening && direct && creation && director
+      ? { generate, opening, direct, creation, director }
+      : undefined
+  if ([generate, opening, direct, creation, director].some(Boolean) && !work)
+    throw new Error('All campaign work budgets must be explicit')
   return {
     mode: 'openai',
     key: options.OPENAI_API_KEY,
@@ -129,6 +160,7 @@ export function loadAiConfig(env: NodeJS.ProcessEnv): AiConfig {
       application: options.IW_OPENAI_APPLICATION_NANOUSD,
       maxAttempts: options.IW_OPENAI_MAX_ATTEMPTS,
       concurrency: options.IW_OPENAI_CONCURRENCY,
+      ...(work && { work }),
     },
     deadlineMs: options.IW_OPENAI_DEADLINE_MS,
     callMs: options.IW_OPENAI_CALL_MS,

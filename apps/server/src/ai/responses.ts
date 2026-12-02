@@ -3,19 +3,28 @@ import OpenAI from 'openai'
 import { z } from 'zod'
 import { GameError } from '../game/game-error.ts'
 import {
+  type FundedWork,
+  type JobAttempt,
   type FundedTurn,
   type ProviderReport,
   type createFinance,
 } from '../storage/finance.ts'
-import { type AiPhase, type OpenAiConfig } from './config.ts'
+import {
+  campaignProfiles,
+  type OperationPhase,
+  type OpenAiConfig,
+} from './config.ts'
+import { campaignDefinitionSchema } from '../game/campaign-definition.ts'
 import { tariffs, tariffVersion, usageSchema } from './pricing.ts'
 import {
   intentWire,
+  directorWire,
   narrationWire,
   requestDigest,
   responsesRequest,
   tokenCountRequest,
   type InterpretInput,
+  type DirectorInput,
   type NarrateInput,
   type ResponsesRequest,
 } from './wire.ts'
@@ -89,7 +98,7 @@ function captureModelOutput(
   )
 }
 
-function readFinal(response: OpenAI.Responses.Response, phase: AiPhase) {
+function readFinal(response: OpenAI.Responses.Response, phase: OperationPhase) {
   const contents = modelContents(response)
   if (
     contents.some(({ type }) => type === 'refusal') ||
@@ -108,7 +117,9 @@ function readFinal(response: OpenAI.Responses.Response, phase: AiPhase) {
     )
   )
     throw new GameError('invalid_provider_response')
-  if (content.text.length > 32_000)
+  if (
+    Buffer.byteLength(content.text) > (phase === 'generate' ? 65_536 : 32_000)
+  )
     throw new GameError('invalid_provider_response')
   let value: unknown
   try {
@@ -116,9 +127,13 @@ function readFinal(response: OpenAI.Responses.Response, phase: AiPhase) {
   } catch {
     throw new GameError('invalid_provider_response')
   }
-  const parsed = (phase === 'interpret' ? intentWire : narrationWire).safeParse(
-    value,
-  )
+  const parsed = {
+    interpret: intentWire,
+    narrate: narrationWire,
+    opening: narrationWire,
+    generate: campaignDefinitionSchema,
+    direct: directorWire,
+  }[phase].safeParse(value)
   if (!parsed.success) throw new GameError('invalid_provider_response')
   return parsed.data
 }
@@ -147,17 +162,35 @@ export function createOpenAiProvider(
     options.verify ??
     (config.countTerms ? createCountVerifier(client) : undefined)
   async function send(
-    phase: AiPhase,
-    input: InterpretInput | NarrateInput,
-    turn: FundedTurn,
+    phase: OperationPhase,
+    input: Parameters<typeof responsesRequest>[2],
+    turn: FundedWork,
     finance: ReturnType<typeof createFinance>,
     signal: AbortSignal,
     capture?: CaptureOutput,
   ): Promise<unknown> {
-    const profile = config.profiles[phase]
+    const profile =
+      phase === 'interpret' || phase === 'narrate'
+        ? config.profiles[phase]
+        : campaignProfiles[phase]
+    const callMs =
+      phase === 'generate'
+        ? 120_000
+        : phase === 'opening'
+          ? 35_000
+          : config.callMs
+    const idleMs =
+      phase === 'generate'
+        ? 40_000
+        : phase === 'opening'
+          ? 20_000
+          : config.idleMs
     const body = responsesRequest(phase, profile, input)
     const digest = requestDigest(body)
-    if (Buffer.byteLength(JSON.stringify(body)) > 24_000)
+    if (
+      Buffer.byteLength(JSON.stringify(body)) >
+      (phase === 'generate' ? 65_536 : 24_000)
+    )
       throw new GameError('input_limit')
     let verified = counts?.[digest]
     if (verified === undefined && verify) {
@@ -210,11 +243,11 @@ export function createOpenAiProvider(
     const upstreamSignal = AbortSignal.any([call.signal, signal])
     const started = performance.now()
     const connect = setTimeout(() => call.abort(), config.connectMs)
-    const deadline = setTimeout(() => call.abort(), config.callMs)
+    const deadline = setTimeout(() => call.abort(), callMs)
     let idle: ReturnType<typeof setTimeout> | undefined
     const resetIdle = () => {
       clearTimeout(idle)
-      idle = setTimeout(() => call.abort(), config.idleMs)
+      idle = setTimeout(() => call.abort(), idleMs)
     }
     const report: ProviderReport = {
       outcome: 'transport',
@@ -228,7 +261,7 @@ export function createOpenAiProvider(
       const result = await client.responses
         .create(body, {
           signal: upstreamSignal,
-          timeout: config.callMs,
+          timeout: callMs,
           headers: { 'X-Client-Request-Id': operationId },
         })
         .withResponse()
@@ -251,9 +284,18 @@ export function createOpenAiProvider(
           report.firstTextMs === undefined
         ) {
           buffer += event.delta
-          if (buffer.length > 32_000)
+          if (
+            Buffer.byteLength(buffer) > (phase === 'generate' ? 65_536 : 32_000)
+          )
             throw new GameError('invalid_provider_response')
-          const field = phase === 'narrate' ? 'text' : '(?:kind|type)'
+          const field =
+            phase === 'generate'
+              ? 'title'
+              : phase === 'direct'
+                ? 'opportunity'
+                : phase === 'interpret'
+                  ? '(?:kind|type)'
+                  : 'text'
           if (new RegExp(`"${field}"\\s*:\\s*"[^"\\s]`, 'u').test(buffer))
             report.firstTextMs = elapsed(started)
         }
@@ -346,6 +388,39 @@ export function createOpenAiProvider(
     ) {
       return narrationWire.parse(
         await send('narrate', input, turn, ledger, signal, capture),
+      )
+    },
+    async generate(
+      input: Extract<
+        Parameters<typeof responsesRequest>[2],
+        { variety: string }
+      >,
+      work: FundedWork<JobAttempt>,
+      ledger: ReturnType<typeof createFinance>,
+      signal: AbortSignal,
+    ) {
+      return campaignDefinitionSchema.parse(
+        await send('generate', input, work, ledger, signal),
+      )
+    },
+    async opening(
+      input: NarrateInput,
+      work: FundedWork<JobAttempt>,
+      ledger: ReturnType<typeof createFinance>,
+      signal: AbortSignal,
+    ) {
+      return narrationWire.parse(
+        await send('opening', input, work, ledger, signal),
+      )
+    },
+    async direct(
+      input: DirectorInput,
+      work: FundedWork<JobAttempt>,
+      ledger: ReturnType<typeof createFinance>,
+      signal: AbortSignal,
+    ) {
+      return directorWire.parse(
+        await send('direct', input, work, ledger, signal),
       )
     },
     hasVerifiedCounts: Boolean(counts || verify),
