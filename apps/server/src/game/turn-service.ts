@@ -23,7 +23,9 @@ import {
 } from '../storage/contracts.ts'
 import { StorageError } from '../storage/errors.ts'
 import { findScenario } from './fixtures.ts'
+import { campaignEntity, compileCampaign } from './compiled-campaign.ts'
 import { GameError } from './game-error.ts'
+import { futureEventOptions } from './future-events.ts'
 import { initialWorld, type GameWorld } from './model.ts'
 import {
   mockNarrative,
@@ -47,6 +49,7 @@ type Settings = {
   leaseMs?: number
   openAi?: OpenAiConfig
   aiTransport?: AiTransportOptions
+  direct?: (campaignId: string) => void
 }
 
 function stopWaiting<T>(operation: () => Promise<T>, signal: AbortSignal) {
@@ -76,7 +79,14 @@ export function createTurnService(
   const shutdown = new AbortController()
   const active = new Set<Promise<unknown>>()
   const config = settings.openAi
-  const ai = config && createOpenAiProvider(config, settings.aiTransport)
+  const ai =
+    config &&
+    createOpenAiProvider(config, {
+      ...settings.aiTransport,
+      requireKnownCharges:
+        Boolean(config.budget.work) ||
+        settings.aiTransport?.requireKnownCharges,
+    })
   const progress = new Map<string, TurnProgress>()
   const listeners = new Map<string, Set<(event: TurnProgress) => void>>()
 
@@ -163,11 +173,16 @@ export function createTurnService(
       campaignId: string,
       request: TurnRequest,
     ): Promise<TurnStatus> {
-      const deadline =
-        clock() + (config?.deadlineMs ?? settings.deadlineMs ?? 10_000)
       if (shutdown.signal.aborted) throw new GameError('temporary')
       const storage = getStorage()
       if (config) storage.finance.recover()
+      const deadline =
+        clock() +
+        (config?.deadlineMs ?? settings.deadlineMs ?? 10_000) +
+        (config?.budget.work &&
+        storage.finance.waitingForDirector(config.budget)
+          ? config.callMs
+          : 0)
       let funded: FundedTurn | undefined
       const leaseMs = config?.leaseMs ?? settings.leaseMs ?? 15_000
       const initialLease = config
@@ -240,10 +255,17 @@ export function createTurnService(
           checkDeadline()
           const snapshot = storage.loadWorld(campaignId, attempt)
           if (!snapshot) throw new StorageError('campaign_missing')
-          const game = campaignSettingsSchema.parse(
+          const campaignSettings = campaignSettingsSchema.parse(
             snapshot.campaign.settings,
-          ).scenario
-          const scenario = game && findScenario(game.key, game.version)
+          )
+          const game = campaignSettings.scenario
+          const scenario = snapshot.definition
+            ? compileCampaign(
+                campaignId,
+                snapshot.definition,
+                campaignSettings.language,
+              )
+            : game && findScenario(game.key, game.version)
           if (!scenario) throw new GameError('unsupported_campaign')
           const world: GameWorld = snapshot
           if (conflictResolved(world, scenario))
@@ -303,7 +325,16 @@ export function createTurnService(
           publish('checking')
           checkDeadline()
           publish('simulating')
-          const result = resolveTurn(world, scenario, plan, attempt.turnId)
+          const advice = snapshot.advice
+          const result = resolveTurn(
+            world,
+            scenario,
+            plan,
+            attempt.turnId,
+            advice && 'proposal' in advice && advice.proposal
+              ? { cause: advice.cause, proposal: advice.proposal }
+              : undefined,
+          )
           const locationId = result.world.campaign.playerLocationId
           checkDeadline()
           publish('narrating')
@@ -314,16 +345,31 @@ export function createTurnService(
               result.outcomes,
               context,
               snapshot.facts,
+              scenario.generated && {
+                definition: scenario.generated,
+                playerAction:
+                  action.type === 'freeText' ? action.text : undefined,
+              },
             )
-            const draft = await stopWaiting(
-              () =>
-                track(
-                  ai.narrate(narration.input, funded!, storage.finance, signal),
-                ),
-              signal,
-            )
-            publish('validating')
-            blocks = narration.render(draft).blocks
+            try {
+              const draft = await stopWaiting(
+                () =>
+                  track(
+                    ai.narrate(
+                      narration.input,
+                      funded!,
+                      storage.finance,
+                      signal,
+                    ),
+                  ),
+                signal,
+              )
+              publish('validating')
+              blocks = narration.render(draft).blocks
+            } catch (error) {
+              if (!result.world.narrative?.ending || signal.aborted) throw error
+              blocks = narration.render({ lines: [] }).blocks
+            }
           } else {
             const narrative = narrationInput(result.outcomes)
             const narrationRequest = providerNarrationInput(narrative)
@@ -338,6 +384,25 @@ export function createTurnService(
             if (locationId) blocks.unshift({ type: 'location', locationId })
           }
           const { choices, choicePlans } = sceneChoices(result.world, scenario)
+          const suggested =
+            !result.world.narrative?.ending &&
+            advice?.opportunity &&
+            campaignEntity(campaignId, 'opportunity', advice.opportunity)
+          const suggestedChoice =
+            suggested &&
+            choicePlans.find(({ plan }) =>
+              plan.steps.some(
+                ({ command }) =>
+                  command.type === 'decide' &&
+                  command.opportunityId === suggested,
+              ),
+            )
+          if (suggestedChoice) {
+            const index = choices.findIndex(
+              ({ id }) => id === suggestedChoice.id,
+            )
+            choices.unshift(...choices.splice(index, 1))
+          }
           const scene: SceneDraft = {
             title: scenario.seed.settings.title,
             blocks,
@@ -352,20 +417,31 @@ export function createTurnService(
           checkDeadline()
 
           publish('saving')
-          return {
-            status: 'committed',
-            scene: storage.commitTurn(
-              attempt,
-              {
-                gameTick: result.world.campaign.gameTick,
-                events: result.events,
-                changes: result.changes,
-                scene,
-                choicePlans,
-              },
-              expiresAt,
-            ),
-          }
+          const committed = storage.commitTurn(
+            attempt,
+            {
+              gameTick: result.world.campaign.gameTick,
+              narrative: result.world.narrative,
+              directorAdviceId:
+                result.appliedAdvice || suggestedChoice
+                  ? advice?.id
+                  : undefined,
+              enableDirector: Boolean(
+                settings.direct &&
+                config?.budget.work &&
+                (!scenario.generated?.mechanics ||
+                  futureEventOptions(result.world, scenario).length),
+              ),
+              events: result.events,
+              changes: result.changes,
+              scene,
+              choicePlans,
+            },
+            expiresAt,
+          )
+          if (scenario.generated && !result.world.narrative?.ending)
+            settings.direct?.(campaignId)
+          return { status: 'committed', scene: committed }
         } catch (error) {
           if (clock() >= leaseUntil) return failedTurn('interrupted')
           if (

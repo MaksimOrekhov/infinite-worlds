@@ -15,10 +15,12 @@ import { z } from 'zod'
 import { applyChange } from './changes.ts'
 import {
   type CampaignSeed,
+  type GeneratedSeed,
   type FailureCode,
   type TurnAttempt,
   type TurnCommit,
   campaignSeedSchema,
+  generatedSeedSchema,
   choicePlansSchema,
   failureCodeSchema,
   idSchema,
@@ -29,6 +31,15 @@ import {
 import { openMigratedDatabase, resolveDatabasePath } from './database.ts'
 import { StorageError, storageOperation } from './errors.ts'
 import { createFinance } from './finance.ts'
+import { createCampaignJobs } from './campaign-jobs.ts'
+import {
+  campaignDefinitionSchema,
+  checkDefinitionReferences,
+  emptyNarrativeState,
+  narrativeStateSchema,
+  type CampaignDefinition,
+} from '../game/campaign-definition.ts'
+import { compileCampaign } from '../game/compiled-campaign.ts'
 import { loadScene, projectScene, readPublicCampaign } from './projection.ts'
 import {
   readCampaignList,
@@ -37,6 +48,7 @@ import {
 } from './game-reads.ts'
 import {
   assignments,
+  campaignDefinitions,
   campaigns,
   facts,
   locations,
@@ -133,20 +145,46 @@ export function openCampaignStorage(
 ) {
   const sqlite = storageOperation(() => openMigratedDatabase(path))
   const db = drizzle(sqlite)
+  const jobs = createCampaignJobs(sqlite, clock)
 
   return {
     finance: createFinance(sqlite, clock),
+    jobs,
     close() {
       sqlite.close()
     },
 
-    createCampaign(input: CampaignSeed) {
+    createCampaign(
+      input: CampaignSeed | GeneratedSeed,
+      definition?: CampaignDefinition,
+      published?: () => void,
+    ) {
       return storageOperation(() => {
-        const seed = campaignSeedSchema.parse(input)
+        const generated =
+          definition && campaignDefinitionSchema.parse(definition)
+        if (generated) {
+          try {
+            checkDefinitionReferences(generated)
+          } catch {
+            throw new StorageError('invalid_input')
+          }
+        }
+        const seed = generated
+          ? {
+              ...generatedSeedSchema.parse({
+                ...compileCampaign(input.id, generated, input.settings.language)
+                  .seed,
+                id: input.id,
+                scene: input.scene,
+                choicePlans: input.choicePlans,
+              }),
+              storyBible: undefined,
+            }
+          : campaignSeedSchema.parse(input)
         const campaignId = seed.id
         const backdropIds = new Set(seed.facts.map(({ id }) => id))
         if (
-          seed.storyBible.backdropFactIds.some((id) => !backdropIds.has(id))
+          seed.storyBible?.backdropFactIds.some((id) => !backdropIds.has(id))
         ) {
           throw new StorageError('invalid_input')
         }
@@ -183,20 +221,30 @@ export function openCampaignStorage(
                 .values({ ...fact, campaignId })
                 .run()
             }
-            const {
-              backdropFactIds,
-              planningNotes,
-              mysteryFactId,
-              schemaVersion,
-            } = seed.storyBible
-            tx.insert(storyBibles)
-              .values({
-                campaignId,
+            if (seed.storyBible) {
+              const {
+                backdropFactIds,
+                planningNotes,
                 mysteryFactId,
                 schemaVersion,
-                outline: { backdropFactIds, planningNotes },
-              })
-              .run()
+              } = seed.storyBible
+              tx.insert(storyBibles)
+                .values({
+                  campaignId,
+                  mysteryFactId,
+                  schemaVersion,
+                  outline: { backdropFactIds, planningNotes },
+                })
+                .run()
+            }
+            if (generated)
+              tx.insert(campaignDefinitions)
+                .values({
+                  campaignId,
+                  definition: generated,
+                  narrative: emptyNarrativeState(),
+                })
+                .run()
             for (const knowledge of seed.npcKnowledge) {
               tx.insert(npcKnowledge)
                 .values({ ...knowledge, campaignId })
@@ -228,6 +276,7 @@ export function openCampaignStorage(
             if (!campaign) {
               throw new StorageError('unavailable')
             }
+            published?.()
             return campaign
           },
           { behavior: 'immediate' },
@@ -358,12 +407,22 @@ export function openCampaignStorage(
             .from(storyBibles)
             .where(eq(storyBibles.campaignId, campaignId))
             .get()
-          if (!bible) {
+          const generated = tx
+            .select()
+            .from(campaignDefinitions)
+            .where(eq(campaignDefinitions.campaignId, campaignId))
+            .get()
+          if (!bible && !generated) {
             throw new StorageError('unavailable')
           }
           return {
             campaign,
             storyBible: bible,
+            ...(generated && {
+              definition: campaignDefinitionSchema.parse(generated.definition),
+              narrative: narrativeStateSchema.parse(generated.narrative),
+              advice: jobs.advice(campaignId, campaign.worldVersion),
+            }),
             locations: tx
               .select()
               .from(locations)
@@ -551,6 +610,17 @@ export function openCampaignStorage(
                     }
               }
             }
+            const narrative = tx
+              .select({ state: campaignDefinitions.narrative })
+              .from(campaignDefinitions)
+              .where(eq(campaignDefinitions.campaignId, campaignId))
+              .get()
+            if (narrative && narrativeStateSchema.parse(narrative.state).ending)
+              return {
+                status: 'failed',
+                reason: 'rejected',
+                code: 'action_rejected',
+              }
             if (campaign.version !== request.expectedWorldVersion) {
               throw new StorageError('version_conflict')
             }
@@ -708,7 +778,93 @@ export function openCampaignStorage(
                 })
                 .run()
             }
+            if (commit.directorAdviceId) {
+              if (!commit.narrative || commit.narrative.ending)
+                throw new StorageError('invalid_change')
+              const advice = jobs.consumeAdvice(
+                campaignId,
+                expectedVersion,
+                commit.directorAdviceId,
+              )
+              const proposal = advice.proposal
+              if (proposal) {
+                if (
+                  !commit.events.some(
+                    ({ type, causeEventSeq, payload }) =>
+                      type === 'director.' + proposal.action &&
+                      causeEventSeq === advice.cause &&
+                      JSON.stringify(payload) === JSON.stringify(proposal),
+                  )
+                )
+                  throw new StorageError('invalid_change')
+              } else
+                tx.insert(worldEvents)
+                  .values({
+                    campaignId,
+                    turnId,
+                    seq: ++seq,
+                    gameTick: commit.gameTick,
+                    type: 'director.highlighted',
+                    payload: { opportunity: advice.opportunity },
+                    causeEventSeq: advice.cause,
+                  })
+                  .run()
+            }
             const turnEvents = { first: previousEventSeq + 1, last: seq }
+            if (commit.narrative) {
+              const {
+                markers,
+                offers,
+                promises,
+                decisions,
+                directed,
+                threats,
+                commitments,
+              } = commit.narrative
+              if (
+                [
+                  ...Object.values(markers),
+                  ...Object.values(offers).map(({ eventSeq }) => eventSeq),
+                  ...Object.values(promises).map(({ eventSeq }) => eventSeq),
+                  ...Object.values(decisions ?? {}),
+                  ...Object.values(directed ?? {}),
+                  ...Object.values(threats ?? {}),
+                  ...Object.values(commitments ?? {}).flatMap(
+                    ({ eventSeq, resolvedSeq }) =>
+                      resolvedSeq === null
+                        ? [eventSeq]
+                        : [eventSeq, resolvedSeq],
+                  ),
+                ].some((reference) => reference > seq)
+              )
+                throw new StorageError('invalid_change')
+              const state = tx
+                .update(campaignDefinitions)
+                .set({ narrative: commit.narrative })
+                .where(eq(campaignDefinitions.campaignId, campaignId))
+                .run()
+              if (state.changes !== 1) throw new StorageError('invalid_change')
+              jobs.staleDirector(campaignId, worldVersion)
+              if (commit.enableDirector && !commit.narrative.ending) {
+                const trigger = commit.events.findIndex(({ type }) =>
+                  [
+                    'conversation.counter',
+                    'conversation.refuse',
+                    'promise.kept',
+                    'promise.broken',
+                    'fact.disclosed',
+                    'assignment.completed',
+                  ].includes(type),
+                )
+                if (trigger !== -1)
+                  jobs.queueDirector(
+                    campaignId,
+                    worldVersion,
+                    previousEventSeq + trigger + 1,
+                    commit.events[trigger].type,
+                  )
+              }
+            }
             for (const change of commit.changes) {
               applyChange(tx, campaignId, change, turnEvents)
             }

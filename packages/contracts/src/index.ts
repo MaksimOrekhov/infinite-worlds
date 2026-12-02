@@ -134,6 +134,26 @@ export const createCampaignRequestSchema = z.strictObject({
   scenarioKey: z.enum(['southern-range', 'municipal-archive']),
 })
 
+export const campaignBriefSchema = z.strictObject({
+  setting: label,
+  genre: label,
+  theme: label,
+  atmosphere: label,
+  role: label,
+  difficulty: z.enum(['gentle', 'standard', 'demanding']),
+  duration: z.literal('short'),
+  language: z.enum(['ru', 'en']),
+  wishes: z.string().trim().max(1200),
+})
+export type CampaignBrief = z.infer<typeof campaignBriefSchema>
+export const campaignCreationRequestSchema = z.strictObject({
+  idempotencyKey: id,
+  brief: campaignBriefSchema,
+})
+export type CampaignCreationRequest = z.infer<
+  typeof campaignCreationRequestSchema
+>
+
 const queryInteger = z.union([
   z.int(),
   z
@@ -296,6 +316,18 @@ export const campaignErrorSchema = z.strictObject({
   ]),
   retryable: z.boolean(),
 })
+
+export const campaignCreationStatusSchema = z.discriminatedUnion('status', [
+  z.strictObject({
+    status: z.literal('pending'),
+    stage: z.enum(['generating', 'opening']),
+  }),
+  z.strictObject({ status: z.literal('ready'), campaignId: id }),
+  z.strictObject({ status: z.literal('failed'), error: campaignErrorSchema }),
+])
+export type CampaignCreationStatus = z.infer<
+  typeof campaignCreationStatusSchema
+>
 
 export type ScenarioKey = z.infer<
   typeof createCampaignRequestSchema

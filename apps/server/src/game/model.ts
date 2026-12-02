@@ -1,5 +1,10 @@
 import { createHash } from 'node:crypto'
 import { type CampaignSeed } from '../storage/contracts.ts'
+import {
+  emptyNarrativeState,
+  type CampaignDefinition,
+  type NarrativeState,
+} from './campaign-definition.ts'
 
 export function stableId(namespace: string, key: string | number) {
   const hex = createHash('sha256')
@@ -9,9 +14,17 @@ export function stableId(namespace: string, key: string | number) {
 }
 
 export type Scenario = {
-  seed: Omit<CampaignSeed, 'id' | 'scene' | 'choicePlans'>
+  seed: Omit<CampaignSeed, 'id' | 'scene' | 'choicePlans' | 'storyBible'> & {
+    storyBible?: CampaignSeed['storyBible']
+  }
+  generated?: CampaignDefinition
   introduction: string
-  routes: readonly { from: string; to: string; requires?: string }[]
+  routes: readonly {
+    from: string
+    to: string
+    requires?: string
+    conditions?: CampaignDefinition['routes'][number]['requires']
+  }[]
   inspections: readonly {
     locationId: string
     factId: string
@@ -24,6 +37,7 @@ export type Scenario = {
     factId: string
     reply: string
     requires?: string
+    conditions?: CampaignDefinition['routes'][number]['requires']
   }[]
   leads: readonly {
     id: string
@@ -31,6 +45,7 @@ export type Scenario = {
     label: string
     requires: readonly string[]
     factId: string
+    conditions?: CampaignDefinition['routes'][number]['requires']
   }[]
   tasks: readonly {
     id: string
@@ -40,6 +55,7 @@ export type Scenario = {
     origin: string
     factId: string
     requires?: string
+    conditions?: CampaignDefinition['routes'][number]['requires']
   }[]
   effects: readonly (
     | {
@@ -59,6 +75,10 @@ export type Scenario = {
       }
   )[]
   disclosures: Readonly<Record<string, string>>
+}
+
+export type LegacyScenario = Scenario & {
+  seed: Omit<CampaignSeed, 'id' | 'scene' | 'choicePlans'>
 }
 
 export type Assignment = {
@@ -108,10 +128,17 @@ export type GameWorld = {
   }[]
   assignments: Assignment[]
   scheduledEvents: ScheduledEvent[]
+  narrative?: NarrativeState
+  relationships?: CampaignSeed['relationships']
   lastEventSeq: number
 }
 
-export function initialWorld(seed: CampaignSeed): GameWorld {
+export function initialWorld(
+  seed: Omit<CampaignSeed, 'storyBible'> & {
+    storyBible?: CampaignSeed['storyBible']
+  },
+  generated = false,
+): GameWorld {
   return {
     campaign: {
       id: seed.id,
@@ -132,6 +159,8 @@ export function initialWorld(seed: CampaignSeed): GameWorld {
     })),
     assignments: [],
     scheduledEvents: [],
+    ...(generated && { narrative: emptyNarrativeState() }),
+    relationships: structuredClone(seed.relationships),
     lastEventSeq: 0,
   }
 }

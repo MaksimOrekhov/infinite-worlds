@@ -5,6 +5,7 @@ import {
   visualPassportSchema,
 } from '@infinite-worlds/contracts'
 import { z } from 'zod'
+import { narrativeStateSchema } from '../game/campaign-definition.ts'
 import { actionPlanSchema } from '../game/action-plan.ts'
 
 export const idSchema = z.uuid().transform((id) => id.toLowerCase())
@@ -93,6 +94,9 @@ export const campaignSeedSchema = z.strictObject({
   choicePlans: choicePlansSchema.optional(),
 })
 
+export const generatedSeedSchema = campaignSeedSchema.omit({ storyBible: true })
+export type GeneratedSeed = z.input<typeof generatedSeedSchema>
+
 export const worldChangeSchema = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('npc.move'),
@@ -141,6 +145,13 @@ export const worldChangeSchema = z.discriminatedUnion('type', [
     originEventSeq: positive,
   }),
   z.strictObject({
+    type: z.literal('schedule.reschedule'),
+    id: idSchema,
+    previousTick: nonnegative,
+    dueTick: nonnegative,
+    eventSeq: positive,
+  }),
+  z.strictObject({
     type: z.literal('schedule.resolve'),
     id: idSchema,
     resolvedEventSeq: positive,
@@ -155,6 +166,9 @@ export const turnAttemptSchema = z.strictObject({
 })
 export const turnCommitSchema = z.strictObject({
   gameTick: nonnegative,
+  narrative: narrativeStateSchema.optional(),
+  directorAdviceId: idSchema.optional(),
+  enableDirector: z.boolean().optional(),
   events: z
     .array(
       z.strictObject({

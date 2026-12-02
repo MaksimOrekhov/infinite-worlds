@@ -1,6 +1,8 @@
 import { type ActionPlan, type Command } from './action-plan.ts'
 import { GameError } from './game-error.ts'
 import { type GameWorld, type Scenario, stableId } from './model.ts'
+import { campaignEntity, meetsConditions } from './compiled-campaign.ts'
+import { type CampaignDefinition } from './campaign-definition.ts'
 
 type PlayerKnowledge = { playerKnowledge: readonly { factId: string }[] }
 
@@ -17,22 +19,78 @@ export function visibleTargets(world: GameWorld, scenario: Scenario) {
     .map(({ id, name }) => ({ id, name }))
   const topics = scenario.topics
     .filter(
-      ({ npcId, requires }) =>
+      ({ npcId, requires, conditions }) =>
         (!requires || knownByPlayer(world, requires)) &&
+        (!conditions || meetsConditions(world, conditions)) &&
         npcs.some(({ id }) => id === npcId),
     )
     .map(({ id, npcId, label }) => ({ id, npcId, label }))
   const tasks = scenario.tasks
     .filter(
-      ({ npcId, requires }) =>
+      ({ npcId, requires, conditions }) =>
         (!requires || knownByPlayer(world, requires)) &&
+        (!conditions || meetsConditions(world, conditions)) &&
         npcs.some(({ id }) => id === npcId),
     )
     .map(({ id, npcId, label }) => ({ id, npcId, label }))
   const leads = scenario.leads
-    .filter(({ requires }) => requires.every((id) => knownByPlayer(world, id)))
+    .filter(
+      ({ requires, conditions }) =>
+        requires.every((id) => knownByPlayer(world, id)) &&
+        (!conditions || meetsConditions(world, conditions)),
+    )
     .map(({ id, label }) => ({ id, label }))
-  return { locations, npcs, topics, tasks, leads }
+  const generated = scenario.generated && {
+    conversations: scenario.generated.conversations
+      .filter(
+        (topic) =>
+          npcs.some(
+            ({ id }) =>
+              id === campaignEntity(world.campaign.id, 'npc', topic.npc),
+          ) && meetsConditions(world, topic.availableWhen),
+      )
+      .map((topic) => ({
+        id: campaignEntity(world.campaign.id, 'conversation', topic.key),
+        npcId: campaignEntity(world.campaign.id, 'npc', topic.npc),
+        label: topic.label,
+        situation: topic.situation,
+        counterOffered: Object.hasOwn(world.narrative?.offers ?? {}, topic.key),
+        ...(scenario.generated?.mechanics && {
+          arguments: scenario.generated.mechanics.arguments
+            .filter(({ conversation }) => conversation === topic.key)
+            .map(({ key, kind, label, requires }) => ({
+              id: campaignEntity(world.campaign.id, 'argument', key),
+              kind,
+              label,
+              supported: meetsConditions(world, requires),
+            })),
+        }),
+      })),
+    opportunities: scenario.generated.opportunities
+      .filter(
+        (item) =>
+          world.campaign.playerLocationId ===
+            campaignEntity(world.campaign.id, 'location', item.location) &&
+          meetsConditions(world, item.requires) &&
+          !Object.hasOwn(world.narrative?.markers ?? {}, item.settles),
+      )
+      .map(({ key, label }) => ({
+        id: campaignEntity(world.campaign.id, 'opportunity', key),
+        label,
+      })),
+    facts: world.playerKnowledge.map(({ factId, disclosedText }) => ({
+      id: factId,
+      text: disclosedText,
+    })),
+  }
+  return {
+    locations,
+    npcs,
+    topics,
+    tasks,
+    leads,
+    ...(generated && { generated }),
+  }
 }
 
 export type VisibleTargets = ReturnType<typeof visibleTargets>
@@ -57,6 +115,30 @@ function hasTarget(command: Command, targets: VisibleTargets): boolean {
       return targets.leads.some(({ id }) => id === command.leadId)
     case 'wait':
       return true
+    case 'ask':
+    case 'persuade':
+    case 'offer':
+    case 'accept':
+    case 'decline':
+      return (
+        targets.generated?.conversations.some(
+          ({ id, npcId, arguments: bases }) =>
+            id === command.topicId &&
+            npcId === command.npcId &&
+            (!('basisId' in command) ||
+              !command.basisId ||
+              bases?.some(({ id }) => id === command.basisId)),
+        ) === true &&
+        (!('evidenceId' in command) ||
+          command.evidenceId === null ||
+          targets.generated.facts.some(({ id }) => id === command.evidenceId))
+      )
+    case 'decide':
+      return (
+        targets.generated?.opportunities.some(
+          ({ id }) => id === command.opportunityId,
+        ) === true
+      )
   }
 }
 
@@ -82,8 +164,9 @@ export function mayExecute(
       return command.locationId === here
     case 'move':
       return scenario.routes.some(
-        ({ from, to, requires }) =>
+        ({ from, to, requires, conditions }) =>
           (!requires || knownByPlayer(world, requires)) &&
+          (!conditions || meetsConditions(world, conditions)) &&
           ((from === here && to === command.destinationId) ||
             (to === here && from === command.destinationId)),
       )
@@ -96,6 +179,7 @@ export function mayExecute(
         npc?.status === 'active' &&
         npc.locationId === here &&
         !!topic &&
+        (!topic.conditions || meetsConditions(world, topic.conditions)) &&
         world.npcKnowledge.some(
           ({ npcId, factId }) => npcId === npc.id && factId === topic.factId,
         )
@@ -110,25 +194,176 @@ export function mayExecute(
         npc?.status === 'active' &&
         npc.locationId === here &&
         task?.origin === here &&
+        (!task.conditions || meetsConditions(world, task.conditions)) &&
         !world.assignments.some(
-          ({ npcId, status }) => npcId === npc.id && status === 'active',
+          ({ npcId, status, taskKey }) =>
+            npcId === npc.id &&
+            (status === 'active' ||
+              (Boolean(scenario.generated) &&
+                status === 'completed' &&
+                taskKey === task.id)),
         )
       )
     }
     case 'discoverClue':
       return scenario.leads.some(
-        ({ id, locationId, requires }) =>
+        ({ id, locationId, requires, conditions, factId }) =>
           id === command.leadId &&
           locationId === here &&
-          requires.every((fact) => knownByPlayer(world, fact)),
+          requires.every((fact) => knownByPlayer(world, fact)) &&
+          (!conditions || meetsConditions(world, conditions)) &&
+          (!scenario.generated || !knownByPlayer(world, factId)),
       )
     case 'wait':
       return true
+    case 'ask':
+    case 'persuade':
+    case 'offer':
+    case 'accept':
+    case 'decline': {
+      const person = world.npcs.find(({ id }) => id === command.npcId)
+      const topic = campaignConversation(world, scenario, command.topicId)
+      if (
+        !topic ||
+        person?.status !== 'active' ||
+        person.locationId !== here ||
+        campaignEntity(world.campaign.id, 'npc', topic.npc) !== person.id ||
+        !meetsConditions(world, topic.availableWhen)
+      )
+        return false
+      if (command.type === 'accept' || command.type === 'decline')
+        return Object.hasOwn(world.narrative?.offers ?? {}, topic.key)
+      return (
+        command.type === 'ask' ||
+        (!Object.hasOwn(world.narrative?.commitments ?? {}, topic.key) &&
+          (world.narrative?.commitments !== undefined ||
+            !Object.hasOwn(
+              world.narrative?.markers ?? {},
+              topic.successMark,
+            )) &&
+          !Object.hasOwn(world.narrative?.offers ?? {}, topic.key))
+      )
+    }
+    case 'decide':
+      return (
+        visibleTargets(world, scenario).generated?.opportunities.some(
+          ({ id }) => id === command.opportunityId,
+        ) === true
+      )
   }
 }
 
-export function conflictResolved(world: PlayerKnowledge, scenario: Scenario) {
-  return knownByPlayer(world, scenario.seed.storyBible.mysteryFactId)
+export function fulfillsPromise(
+  definition: CampaignDefinition,
+  topic: CampaignDefinition['conversations'][number],
+  item: CampaignDefinition['opportunities'][number],
+) {
+  return definition.mechanics
+    ? definition.mechanics.fulfillment.some(
+        ({ conversation, decision }) =>
+          conversation === topic.key && decision === item.key,
+      )
+    : item.settles === topic.followThrough
+}
+
+export function canMakePromise(
+  world: GameWorld,
+  scenario: Scenario,
+  topic: CampaignDefinition['conversations'][number],
+) {
+  if (topic.promiseMinutes === null) return true
+  const definition = scenario.generated!
+  const { id, playerLocationId, gameTick } = world.campaign
+  const deadline = gameTick + topic.promiseMinutes
+  const projected = {
+    ...world,
+    narrative: {
+      ...world.narrative!,
+      markers: {
+        ...world.narrative!.markers,
+        [topic.successMark]: world.lastEventSeq + 1,
+      },
+    },
+  }
+  const reachable = new Map([[playerLocationId, gameTick]])
+  const queue = [playerLocationId]
+  for (const place of queue) {
+    const time = reachable.get(place)!
+    for (const { from, to, conditions } of scenario.routes) {
+      const destination = from === place ? to : to === place ? from : null
+      if (
+        !destination ||
+        reachable.has(destination) ||
+        !world.locations.some(
+          ({ id, knownToPlayer }) => id === destination && knownToPlayer,
+        )
+      )
+        continue
+      if (
+        !meetsConditions(
+          {
+            ...projected,
+            campaign: {
+              ...world.campaign,
+              playerLocationId: place,
+              gameTick: time,
+            },
+          },
+          conditions ?? [],
+        )
+      )
+        continue
+      reachable.set(destination, time + 2)
+      queue.push(destination)
+    }
+  }
+  return definition.opportunities.some((item) => {
+    if (
+      !fulfillsPromise(definition, topic, item) ||
+      Object.hasOwn(projected.narrative.markers, item.settles)
+    )
+      return false
+    const place = campaignEntity(id, 'location', item.location)
+    const earliest = reachable.get(place)
+    if (earliest === undefined) return false
+    const tick = Math.max(
+      earliest + 1,
+      ...item.requires.map(({ tick }) => tick ?? 0),
+    )
+    return (
+      tick < deadline &&
+      meetsConditions(
+        {
+          ...projected,
+          campaign: {
+            ...world.campaign,
+            playerLocationId: place,
+            gameTick: tick,
+          },
+        },
+        item.requires,
+      )
+    )
+  })
+}
+
+export function campaignConversation(
+  world: GameWorld,
+  scenario: Scenario,
+  id: string,
+) {
+  return scenario.generated?.conversations.find(
+    ({ key }) => campaignEntity(world.campaign.id, 'conversation', key) === id,
+  )
+}
+
+export function conflictResolved(
+  world: PlayerKnowledge & Pick<GameWorld, 'narrative'>,
+  scenario: Scenario,
+) {
+  if (scenario.generated) return Boolean(world.narrative?.ending)
+  const mystery = scenario.seed.storyBible?.mysteryFactId
+  return mystery !== undefined && knownByPlayer(world, mystery)
 }
 
 export function sceneChoices(world: GameWorld, scenario: Scenario) {
@@ -142,10 +377,11 @@ export function sceneChoices(world: GameWorld, scenario: Scenario) {
   )
   if (!here) throw new GameError('unsupported_campaign')
 
-  const candidates: {
+  type Candidate = {
     label: string
     command: Exclude<Command, { type: 'parallelAssign' }>
-  }[] = [
+  }
+  const candidates: Candidate[] = [
     {
       label: `Осмотр: ${here.name}`,
       command: { type: 'inspect', locationId: here.id },
@@ -166,6 +402,40 @@ export function sceneChoices(world: GameWorld, scenario: Scenario) {
       label: `Поручение: ${targets.npcs.find((npc) => npc.id === npcId)!.name} · ${label}`,
       command: { type: 'assign' as const, npcId, taskId: id },
     })),
+    ...(targets.generated?.opportunities ?? []).map(({ id, label }) => ({
+      label,
+      command: { type: 'decide' as const, opportunityId: id },
+    })),
+    ...(targets.generated?.conversations ?? []).flatMap<Candidate>(
+      ({ id, npcId, label, counterOffered }) =>
+        counterOffered
+          ? [
+              {
+                label: 'Принять предложение · ' + label,
+                command: { type: 'accept' as const, npcId, topicId: id },
+              },
+              {
+                label: 'Отклонить предложение · ' + label,
+                command: { type: 'decline' as const, npcId, topicId: id },
+              },
+            ]
+          : [
+              {
+                label: 'Обсудить · ' + label,
+                command: { type: 'ask' as const, npcId, topicId: id },
+              },
+              {
+                label: 'Предложить договорённость · ' + label,
+                command: {
+                  type: 'offer' as const,
+                  npcId,
+                  topicId: id,
+                  argument: 'request' as const,
+                  evidenceId: null,
+                },
+              },
+            ],
+    ),
     { label: 'Подождать 5 минут', command: { type: 'wait', minutes: 5 } },
   ]
 

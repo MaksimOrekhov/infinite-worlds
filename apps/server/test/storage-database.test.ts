@@ -150,6 +150,101 @@ it('backs up a WAL database, and preserves earlier data across an incremental mi
   }
 })
 
+it('preserves actual and unresolved entries, audit, and policy when upgrading the pre-creation ledger', async () => {
+  await migrateDatabase(databasePath, legacyMigrationsThrough(4))
+  const campaign = randomUUID()
+  const turn = randomUUID()
+  const settled = randomUUID()
+  const unknown = randomUUID()
+  const policy =
+    '{"request":"31000000","turn":"41000000","campaign":"440000000","application":"440000000","maxAttempts":1,"concurrency":1}'
+  const before = new Database(databasePath)
+  let sourceRows: unknown
+  let sourceAudit: unknown
+  try {
+    before.pragma('foreign_keys = ON')
+    before
+      .prepare(
+        "INSERT INTO campaigns (id,settings_json,visual_passport_json,created_at,updated_at) VALUES (?, '{}', '{}', 100, 100)",
+      )
+      .run(campaign)
+    before
+      .prepare(
+        `INSERT INTO turns (campaign_id,id,idempotency_key,request_hash,expected_version,result_version,status,attempt_no,created_at,updated_at)
+      VALUES (?, ?, ?, 'digest',0,1,'committed',1,100,200)`,
+      )
+      .run(campaign, turn, randomUUID())
+    const insert =
+      before.prepare(`INSERT INTO usage_records (campaign_id,id,turn_id,attempt_no,operation_id,provider,model,status,operation,billing_state,tariff_version,
+      reserved_nano,actual_nano,slot_held,input_tokens,output_tokens,provider_request_id,created_at)
+      VALUES (?, ?, ?, 1, ?, 'openai','gpt-6.1-terra', ?, ?, ?, 'openai-standard-2026-12-02', ?, ?, 0, ?, ?, ?, 100)`)
+    insert.run(
+      campaign,
+      randomUUID(),
+      turn,
+      settled,
+      'recorded',
+      'interpret',
+      'settled',
+      5000,
+      1000,
+      10,
+      4,
+      'request-settled',
+    )
+    insert.run(
+      campaign,
+      randomUUID(),
+      turn,
+      unknown,
+      'unknown',
+      'narrate',
+      'unknown',
+      22000,
+      null,
+      null,
+      null,
+      'request-unknown',
+    )
+    before
+      .prepare(
+        "INSERT INTO ai_finance_audit (campaign_id,operation_id,event,detail,created_at) VALUES (?,?,'unknown','interrupted',100)",
+      )
+      .run(campaign, unknown)
+    before.prepare('INSERT INTO ai_budget (id,policy) VALUES (1,?)').run(policy)
+    sourceRows = before
+      .prepare('SELECT * FROM usage_records ORDER BY operation_id')
+      .all()
+    sourceAudit = before.prepare('SELECT * FROM ai_finance_audit').all()
+  } finally {
+    before.close()
+  }
+  await migrateDatabase(databasePath)
+  const after = new Database(databasePath)
+  try {
+    const rows = after
+      .prepare('SELECT * FROM usage_records ORDER BY operation_id')
+      .all() as Record<string, unknown>[]
+    expect(rows.every(({ job_id }) => job_id === null)).toBe(true)
+    expect(
+      rows.map((row) => {
+        const historical = { ...row }
+        delete historical.job_id
+        return historical
+      }),
+    ).toEqual(sourceRows)
+    expect(after.prepare('SELECT * FROM ai_finance_audit').all()).toEqual(
+      sourceAudit,
+    )
+    expect(after.prepare('SELECT policy FROM ai_budget').pluck().get()).toBe(
+      policy,
+    )
+    expect(after.pragma('foreign_key_check')).toEqual([])
+  } finally {
+    after.close()
+  }
+})
+
 it('upgrades a version-0000 save with a committed action and never invents historical input', async () => {
   await migrateDatabase(databasePath, legacyMigrationsThrough(1))
 
@@ -250,9 +345,12 @@ it('upgrades a version-0000 save with a committed action and never invents histo
     const newConstraintNames = [
       'ai_finance_audit_no_delete',
       'ai_finance_audit_no_update',
+      'campaign_jobs_campaign_id_id_unique',
+      'campaign_jobs_trigger',
       'usage_attempt_operation',
       'usage_billing_state',
       'usage_campaign_turn',
+      'usage_job_attempt_operation',
     ]
     const upgradedConstraints = upgraded
       .prepare<[], { name: string; sql: string }>(

@@ -2,6 +2,8 @@ import {
   type CampaignError,
   type TurnProgress,
   campaignErrorSchema,
+  campaignCreationRequestSchema,
+  campaignCreationStatusSchema,
   campaignIdParamsSchema,
   campaignListQuerySchema,
   createCampaignRequestSchema,
@@ -18,6 +20,8 @@ import { ZodError } from 'zod'
 import { GameError } from '../game/game-error.ts'
 import { type NarrativeProvider } from '../game/narrative.ts'
 import { createTurnService } from '../game/turn-service.ts'
+import { createCampaignCreationService } from '../game/campaign-creation.ts'
+import { createNarrativeDirector } from '../game/narrative-director.ts'
 import { openCampaignStorage } from '../storage/campaign-storage.ts'
 import { StorageError } from '../storage/errors.ts'
 
@@ -83,7 +87,12 @@ export function registerCampaignRoutes(
   let storage: ReturnType<typeof openCampaignStorage> | undefined
   const getStorage = () =>
     (storage ??= openCampaignStorage(options.databasePath, options.clock))
-  const service = createTurnService(getStorage, options)
+  const director = createNarrativeDirector(getStorage, options)
+  const service = createTurnService(getStorage, {
+    ...options,
+    direct: director.schedule,
+  })
+  const creation = createCampaignCreationService(getStorage, options)
   const connections = new Set<() => void>()
   const openAi = options.openAi
 
@@ -100,7 +109,7 @@ export function registerCampaignRoutes(
     })
   app.addHook('preClose', async () => {
     for (const close of connections) close()
-    await service.stop()
+    await Promise.all([service.stop(), creation.stop(), director.stop()])
   })
   app.addHook('onClose', async () => {
     storage?.close()
@@ -161,6 +170,27 @@ export function registerCampaignRoutes(
         .header('Location', `/api/campaigns/${campaign.id}`)
         .send(campaign)
     })
+
+    api.post('/api/campaign-creations', async (request, reply) => {
+      const result = campaignCreationStatusSchema.parse(
+        creation.submit(campaignCreationRequestSchema.parse(request.body)),
+      )
+      return reply.code(result.status === 'pending' ? 202 : 200).send(result)
+    })
+
+    api.get(
+      '/api/campaign-creations/:idempotencyKey',
+      async (request, reply) => {
+        const { campaignId: idempotencyKey } = campaignIdParamsSchema.parse({
+          campaignId: (request.params as { idempotencyKey?: string })
+            .idempotencyKey,
+        })
+        const result = creation.status(idempotencyKey)
+        return result
+          ? campaignCreationStatusSchema.parse(result)
+          : reply.code(404).send(safeError('campaign_missing'))
+      },
+    )
 
     api.get('/api/campaigns', async (request) => {
       const { offset, limit } = campaignListQuerySchema.parse(request.query)

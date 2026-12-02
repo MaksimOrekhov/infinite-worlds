@@ -60,6 +60,12 @@ export const locations = sqliteTable(
   ],
 )
 
+export const campaignDefinitions = sqliteTable('campaign_definitions', {
+  campaignId: campaignId().primaryKey(),
+  definition: json('definition_json'),
+  narrative: json('narrative_json'),
+})
+
 export const npcs = sqliteTable(
   'npcs',
   {
@@ -367,18 +373,53 @@ export const scheduledEvents = sqliteTable(
   ],
 )
 
+// A creation holds a stable ledger scope before a public campaign exists.
+export const campaignJobs = sqliteTable(
+  'campaign_jobs',
+  {
+    id: entityId().primaryKey(),
+    campaignId: text('campaign_id').notNull(),
+    kind: text('kind', { enum: ['creation', 'director'] }).notNull(),
+    input: json('input_json'),
+    requestHash: text('request_hash').notNull(),
+    checkpoint: text('checkpoint_json', { mode: 'json' }),
+    status: text('status', {
+      enum: ['queued', 'pending', 'ready', 'failed', 'stale'],
+    }).notNull(),
+    attemptNo: integer('attempt_no').notNull(),
+    leaseUntil: integer('lease_until'),
+    worldVersion: integer('world_version'),
+    triggerSeq: integer('trigger_seq'),
+    triggerKey: text('trigger_key'),
+    error: text('error'),
+    createdAt: integer('created_at').notNull(),
+  },
+  (t) => [
+    unique().on(t.campaignId, t.id),
+    uniqueIndex('campaign_jobs_trigger').on(t.campaignId, t.triggerKey),
+    check(
+      'campaign_job_kind',
+      sql`(${t.kind} = 'creation' AND ${t.worldVersion} IS NULL AND ${t.triggerSeq} IS NULL) OR
+  (${t.kind} = 'director' AND ${t.worldVersion} >= 0 AND ${t.triggerSeq} > 0 AND ${t.triggerKey} IS NOT NULL)`,
+    ),
+  ],
+)
+
 export const usageRecords = sqliteTable(
   'usage_records',
   {
-    campaignId: campaignId(),
+    campaignId: text('campaign_id').notNull(),
     id: entityId(),
-    turnId: text('turn_id').notNull(),
+    turnId: text('turn_id'),
+    jobId: text('job_id'),
     attemptNo: integer('attempt_no').notNull(),
     operationId: text('operation_id').notNull(),
     provider: text('provider').notNull(),
     model: text('model'),
     status: text('status', { enum: ['recorded', 'unknown'] }).notNull(),
-    operation: text('operation', { enum: ['interpret', 'narrate'] }),
+    operation: text('operation', {
+      enum: ['interpret', 'narrate', 'generate', 'opening', 'direct'],
+    }),
     billingState: text('billing_state', {
       enum: [
         'reserved',
@@ -421,6 +462,9 @@ export const usageRecords = sqliteTable(
     uniqueIndex('usage_attempt_operation')
       .on(t.campaignId, t.turnId, t.attemptNo, t.operation)
       .where(sql`${t.operation} IS NOT NULL`),
+    uniqueIndex('usage_job_attempt_operation')
+      .on(t.campaignId, t.jobId, t.attemptNo, t.operation)
+      .where(sql`${t.jobId} IS NOT NULL`),
     index('usage_billing_state').on(t.billingState, t.slotHeld),
     index('usage_campaign_turn').on(t.campaignId, t.turnId),
     unique().on(t.campaignId, t.operationId),
@@ -428,6 +472,11 @@ export const usageRecords = sqliteTable(
       columns: [t.campaignId, t.turnId],
       foreignColumns: [turns.campaignId, turns.id],
     }),
+    foreignKey({
+      columns: [t.campaignId, t.jobId],
+      foreignColumns: [campaignJobs.campaignId, campaignJobs.id],
+    }),
+    check('usage_parent', sql`(${t.turnId} IS NULL) <> (${t.jobId} IS NULL)`),
     check(
       'usage_counts',
       sql`${t.attemptNo} > 0 AND (

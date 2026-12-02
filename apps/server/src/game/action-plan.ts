@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { argumentKinds } from './campaign-definition.ts'
 
 const id = z.uuid().transform((value) => value.toLowerCase())
 const assign = z.strictObject({
@@ -7,6 +8,26 @@ const assign = z.strictObject({
   taskId: id,
 })
 
+export function socialCommandSchemas<
+  T extends z.ZodType<string>,
+  B extends z.ZodType<string | null | undefined>,
+>(identifier: T, basisId: B) {
+  const topic = { npcId: identifier, topicId: identifier }
+  const argument = {
+    argument: z.enum(argumentKinds),
+    evidenceId: identifier.nullable(),
+    basisId,
+  }
+  return [
+    z.strictObject({ type: z.literal('ask'), ...topic }),
+    z.strictObject({ type: z.literal('persuade'), ...topic, ...argument }),
+    z.strictObject({ type: z.literal('offer'), ...topic, ...argument }),
+    z.strictObject({ type: z.literal('accept'), ...topic }),
+    z.strictObject({ type: z.literal('decline'), ...topic }),
+    z.strictObject({ type: z.literal('decide'), opportunityId: identifier }),
+  ] as const
+}
+
 const command = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('inspect'), locationId: id }),
   z.strictObject({ type: z.literal('talk'), npcId: id, topicId: id }),
@@ -14,6 +35,7 @@ const command = z.discriminatedUnion('type', [
   assign,
   z.strictObject({ type: z.literal('discoverClue'), leadId: id }),
   z.strictObject({ type: z.literal('wait'), minutes: z.int().min(1).max(60) }),
+  ...socialCommandSchemas(id, id.nullable().optional()),
   z.strictObject({
     type: z.literal('parallelAssign'),
     orders: z.array(assign).min(2).max(3),

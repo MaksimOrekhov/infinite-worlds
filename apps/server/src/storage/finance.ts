@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { type Database } from 'better-sqlite3'
 import { type NarrativeUsage } from '@infinite-worlds/contracts'
 import {
-  type AiPhase,
+  type OperationPhase,
   type BudgetPolicy,
   type ModelProfile,
 } from '../ai/config.ts'
@@ -19,15 +19,28 @@ import { type TurnAttempt } from './contracts.ts'
 import { StorageError } from './errors.ts'
 
 type Reservation = {
-  phase: AiPhase
+  phase: OperationPhase
   profile: ModelProfile
   operationId: string
 }
-export type FundedTurn = {
-  attempt: TurnAttempt
+export type JobAttempt = {
+  campaignId: string
+  jobId: string
+  kind: 'creation' | 'director'
+  attemptNo: number
+}
+type WorkAttempt = TurnAttempt | JobAttempt
+
+function isJob(attempt: WorkAttempt): attempt is JobAttempt {
+  return 'jobId' in attempt
+}
+
+export type FundedWork<T extends WorkAttempt = WorkAttempt> = {
+  attempt: T
   owner: string
   reservations: Reservation[]
 }
+export type FundedTurn = FundedWork<TurnAttempt>
 export type ProviderReport = {
   outcome: string
   terminal: boolean
@@ -192,6 +205,22 @@ export function createFinance(db: Database, clock: () => number) {
   const audit = db.prepare(
     'INSERT INTO ai_finance_audit (campaign_id, operation_id, event, detail, created_at) VALUES (?, ?, ?, ?, ?)',
   )
+  const liveDirectorSlots = db
+    .prepare<[], { slots: bigint }>(
+      "SELECT COALESCE(SUM(slot_held), 0) AS slots FROM usage_records WHERE operation = 'direct' AND billing_state = 'dispatching'",
+    )
+    .safeIntegers()
+  const liveForeground = db.prepare<[number]>(
+    "SELECT 1 FROM turns WHERE status = 'pending' AND lease_until > ? LIMIT 1",
+  )
+
+  function waitingForDirector(policy: BudgetPolicy, exposure = totals()) {
+    const limit = BigInt(policy.concurrency)
+    return (
+      exposure.slots >= limit &&
+      exposure.slots - liveDirectorSlots.get()!.slots < limit
+    )
+  }
   function totals(campaign?: string, turn?: string): Totals {
     const where = turn ? ' AND turn_id = ?' : ''
     return db
@@ -214,7 +243,33 @@ export function createFinance(db: Database, clock: () => number) {
       )!
   }
 
-  function requireLive(attempt: TurnAttempt, now: number) {
+  function requireLive(attempt: WorkAttempt, now: number) {
+    if ('jobId' in attempt) {
+      const live = db
+        .prepare(
+          `
+        SELECT 1 FROM campaign_jobs j
+        WHERE j.campaign_id = ? AND j.id = ? AND j.attempt_no = ?
+          AND j.kind = ? AND j.status = 'pending' AND j.lease_until > ?
+          AND (j.kind = 'creation' OR EXISTS (
+            SELECT 1 FROM campaigns c JOIN campaign_definitions d ON d.campaign_id = c.id
+            JOIN world_events e ON e.campaign_id = c.id AND e.seq = j.trigger_seq
+            WHERE c.id = j.campaign_id AND c.world_version = j.world_version
+              AND json_extract(d.narrative_json, '$.ending') IS NULL
+              AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.campaign_id = c.id AND t.status = 'pending')
+          ))
+      `,
+        )
+        .get(
+          attempt.campaignId,
+          attempt.jobId,
+          attempt.attemptNo,
+          attempt.kind,
+          now,
+        )
+      if (!live) throw new StorageError('attempt_inactive')
+      return
+    }
     const live = db
       .prepare(
         `
@@ -239,17 +294,19 @@ export function createFinance(db: Database, clock: () => number) {
     const now = clock()
     const rows = db
       .prepare<
-        [number],
+        [number, number],
         { campaign_id: string; operation_id: string; billing_state: string }
       >(
         `
       SELECT u.campaign_id, u.operation_id, u.billing_state FROM usage_records u
-      JOIN turns t ON t.campaign_id = u.campaign_id AND t.id = u.turn_id
+      LEFT JOIN turns t ON t.campaign_id = u.campaign_id AND t.id = u.turn_id
+      LEFT JOIN campaign_jobs j ON j.campaign_id = u.campaign_id AND j.id = u.job_id
       WHERE u.billing_state IN ('reserved', 'dispatching')
-        AND (t.status <> 'pending' OR t.attempt_no <> u.attempt_no OR t.lease_until <= ?)
+        AND ((u.turn_id IS NOT NULL AND (t.status <> 'pending' OR t.attempt_no <> u.attempt_no OR t.lease_until <= ?))
+          OR (u.job_id IS NOT NULL AND (j.status <> 'pending' OR j.attempt_no <> u.attempt_no OR j.lease_until <= ?)))
     `,
       )
-      .all(now)
+      .all(now, now)
     for (const row of rows) {
       const state = row.billing_state === 'reserved' ? 'not_charged' : 'unknown'
       db.prepare(
@@ -279,16 +336,37 @@ export function createFinance(db: Database, clock: () => number) {
 
   function verifyBudget(
     policy: BudgetPolicy,
-    attempt: TurnAttempt,
+    attempt: WorkAttempt,
     additional: bigint,
   ) {
+    const [scopeExposure, scopeLimit] =
+      'jobId' in attempt
+        ? [
+            db
+              .prepare<[string, string, string], { spent: bigint }>(
+                `
+            SELECT COALESCE(SUM(COALESCE(actual_nano, 0) +
+              CASE WHEN billing_state IN ('reserved','dispatching','unknown','unpriced') THEN reserved_nano ELSE 0 END), 0) AS spent
+            FROM usage_records WHERE campaign_id = ? AND (job_id = ? OR (? = 'director' AND operation = 'direct'))
+          `,
+              )
+              .safeIntegers()
+              .get(attempt.campaignId, attempt.jobId, attempt.kind)!.spent,
+            policy.work?.[attempt.kind] ?? 0n,
+          ]
+        : [budgetExposure(attempt.campaignId, attempt.turnId), policy.turn]
     if (
       budgetExposure() + additional > policy.application ||
       budgetExposure(attempt.campaignId) + additional > policy.campaign ||
-      budgetExposure(attempt.campaignId, attempt.turnId) + additional >
-        policy.turn
+      scopeExposure + additional > scopeLimit
     )
       throw new GameError('budget_exceeded')
+  }
+
+  function requestLimit(policy: BudgetPolicy, phase: OperationPhase) {
+    return phase === 'interpret' || phase === 'narrate'
+      ? policy.request
+      : (policy.work?.[phase] ?? 0n)
   }
 
   return {
@@ -321,26 +399,55 @@ export function createFinance(db: Database, clock: () => number) {
       }).immediate()
     },
 
-    reserve(
-      attempt: TurnAttempt,
-      profiles: Record<AiPhase, ModelProfile>,
-      phases: AiPhase[],
+    reserve<T extends WorkAttempt>(
+      attempt: T,
+      profiles: Partial<Record<OperationPhase, ModelProfile>>,
+      phases: readonly OperationPhase[],
       policy: BudgetPolicy,
-    ): FundedTurn {
-      // Called in the same immediate transaction as the turn reservation.
+    ): FundedWork<T> {
+      // Called in the same immediate transaction as the work reservation.
       const now = clock()
       requireLive(attempt, now)
       reap()
       policyMatches(policy)
-      if (attempt.attemptNo > policy.maxAttempts)
+      const job = isJob(attempt) ? attempt : null
+      if (!job && attempt.attemptNo > policy.maxAttempts)
         throw new GameError('attempt_limit')
-      if (totals().slots >= BigInt(policy.concurrency))
+      const exposure = totals()
+      if (
+        (job || policy.work) &&
+        (exposure.unknown_count > 0n || exposure.uncertain !== 0n)
+      )
+        throw new GameError('budget_exceeded')
+      if (
+        exposure.slots >= BigInt(policy.concurrency) &&
+        (job || !waitingForDirector(policy, exposure))
+      )
         throw new GameError('provider_busy')
       const owner = randomUUID()
       const reservations = phases.map((phase) => {
         const profile = profiles[phase]
+        if (
+          !profile ||
+          (job
+            ? job.kind === 'director'
+              ? phase !== 'direct'
+              : !['generate', 'opening'].includes(phase)
+            : !['interpret', 'narrate'].includes(phase))
+        )
+          throw new StorageError('conflict')
+        if (
+          job &&
+          db
+            .prepare(
+              'SELECT 1 FROM usage_records WHERE job_id = ? AND operation = ? AND sent_at IS NOT NULL',
+            )
+            .get(job.jobId, phase)
+        )
+          throw new GameError('attempt_limit')
         const amount = maximumCost(profile.model, profile.input, profile.output)
-        if (amount > policy.request) throw new GameError('budget_exceeded')
+        if (amount > requestLimit(policy, phase))
+          throw new GameError('budget_exceeded')
         return { phase, profile, amount, operationId: randomUUID() }
       })
       verifyBudget(
@@ -352,14 +459,15 @@ export function createFinance(db: Database, clock: () => number) {
         db.prepare(
           `
           INSERT INTO usage_records (
-            id, campaign_id, turn_id, attempt_no, operation_id, provider, model, status,
+            id, campaign_id, turn_id, job_id, attempt_no, operation_id, provider, model, status,
             created_at, operation, owner, billing_state, tariff_version, reserved_nano, input_upper, output_limit
-          ) VALUES (?, ?, ?, ?, ?, 'openai', ?, 'unknown', ?, ?, ?, 'reserved', ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, 'openai', ?, 'unknown', ?, ?, ?, 'reserved', ?, ?, ?, ?)
         `,
         ).run(
           randomUUID(),
           attempt.campaignId,
-          attempt.turnId,
+          'turnId' in attempt ? attempt.turnId : null,
+          job?.jobId ?? null,
           attempt.attemptNo,
           operationId,
           profile.model,
@@ -390,9 +498,11 @@ export function createFinance(db: Database, clock: () => number) {
       }
     },
 
+    waitingForDirector,
+
     beginCount(
-      turn: FundedTurn,
-      phase: AiPhase,
+      turn: FundedWork,
+      phase: OperationPhase,
       digest: string,
       policy: BudgetPolicy,
       terms: string,
@@ -402,6 +512,14 @@ export function createFinance(db: Database, clock: () => number) {
           const now = clock()
           requireLive(turn.attempt, now)
           policyMatches(policy)
+          if (
+            'jobId' in turn.attempt &&
+            turn.attempt.kind === 'director' &&
+            liveForeground.get(now)
+          )
+            throw new GameError('provider_busy')
+          if (policy.work && totals().unknown_count > 0n)
+            throw new GameError('budget_exceeded')
           const { campaignId } = turn.attempt
           const part = turn.reservations.find((item) => item.phase === phase)
           if (!part) throw new StorageError('conflict')
@@ -449,8 +567,8 @@ export function createFinance(db: Database, clock: () => number) {
     },
 
     dispatch(
-      turn: FundedTurn,
-      phase: AiPhase,
+      turn: FundedWork,
+      phase: OperationPhase,
       digest: string,
       input: number,
       policy: BudgetPolicy,
@@ -462,6 +580,12 @@ export function createFinance(db: Database, clock: () => number) {
           requireLive(turn.attempt, now)
           reap()
           policyMatches(policy)
+          if (
+            'jobId' in turn.attempt &&
+            turn.attempt.kind === 'director' &&
+            liveForeground.get(now)
+          )
+            throw new GameError('provider_busy')
           const { campaignId } = turn.attempt
           const part = turn.reservations.find((item) => item.phase === phase)
           if (!part) throw new StorageError('conflict')
@@ -482,12 +606,15 @@ export function createFinance(db: Database, clock: () => number) {
             input,
             part.profile.output,
           )
-          if (amount > row.reserved_nano || amount > policy.request)
+          if (
+            amount > row.reserved_nano ||
+            amount > requestLimit(policy, phase)
+          )
             throw new GameError('budget_exceeded')
           verifyBudget(policy, turn.attempt, amount - row.reserved_nano)
           const exposure = totals()
           if (
-            requireKnownCharges &&
+            (requireKnownCharges || 'jobId' in turn.attempt) &&
             (exposure.unknown_count > 0n || exposure.uncertain !== 0n)
           )
             throw new GameError('budget_exceeded')
@@ -692,7 +819,7 @@ export function createFinance(db: Database, clock: () => number) {
         .immediate()
     },
 
-    releaseUnused(turn: FundedTurn) {
+    releaseUnused(turn: FundedWork) {
       db.transaction(() => {
         const now = clock()
         for (const { operationId } of turn.reservations) {
