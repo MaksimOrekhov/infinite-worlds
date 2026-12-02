@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import {
   failedTurn,
   publicSceneSchema,
+  visualVariants,
   type ScenarioKey,
   type TurnFailureCode,
   type TurnRequest,
@@ -71,9 +72,18 @@ export function createTurnService(
       const scenario = findScenario(scenarioKey, 1)
       if (!scenario) throw new GameError('unsupported_campaign')
       const seed = structuredClone(scenario.seed)
+      const id = randomUUID()
+      const presetId = seed.visualPassport.presetId
+      const variants = visualVariants[presetId]
       const opening = {
         ...seed,
-        id: randomUUID(),
+        id,
+        visualPassport: {
+          schemaVersion: 2 as const,
+          presetId,
+          variantId:
+            variants[Number.parseInt(id.slice(-2), 16) % variants.length],
+        },
         scene: {
           title: seed.settings.title,
           blocks: [
@@ -190,6 +200,12 @@ export function createTurnService(
           title: scenario.seed.settings.title,
           blocks,
           choices,
+          ...(result.outcomes.some(
+            ({ visibility, ...outcome }) =>
+              visibility === 'required' &&
+              'kind' in outcome &&
+              outcome.kind === 'completed',
+          ) && { cue: { schemaVersion: 1, effect: 'transmission' } }),
         }
         checkDeadline()
 

@@ -8,6 +8,7 @@ import { and, desc, eq, gt, isNotNull } from 'drizzle-orm'
 import { type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3'
 import { z } from 'zod'
 import { findScenario } from '../game/fixtures.ts'
+import { stableId } from '../game/model.ts'
 import { conflictResolved } from '../game/rules.ts'
 import { campaignSettingsSchema } from './contracts.ts'
 import { readPublicCampaign } from './projection.ts'
@@ -125,6 +126,20 @@ export function readCampaignView(db: Reader, id: string) {
     .orderBy(assignments.originEventSeq, assignments.id)
     .all()
   const settings = campaignSettingsSchema.parse(head.settings)
+  const archiveEntry =
+    settings.scenario?.key === 'municipal-archive' &&
+    settings.scenario.version === 1
+      ? db
+          .select({ text: playerKnowledge.disclosedText })
+          .from(playerKnowledge)
+          .where(
+            and(
+              eq(playerKnowledge.campaignId, id),
+              eq(playerKnowledge.factId, stableId('municipal-archive', 'lead')),
+            ),
+          )
+          .get()
+      : undefined
   return campaignViewSchema.parse({
     id: campaign.id,
     title: settings.title,
@@ -138,6 +153,19 @@ export function readCampaignView(db: Reader, id: string) {
     knownLocations,
     knownNpcs,
     assignments: publicAssignments,
+    ...(archiveEntry && {
+      artifacts: [
+        {
+          id: 'archive-register',
+          kind: 'document',
+          title: 'Лист регистрации описи',
+          sections: [
+            { title: 'Опись', text: archiveEntry.text },
+            { title: 'Реквизиты', text: 'Место обнаружения — читальный зал.' },
+          ],
+        },
+      ],
+    }),
   })
 }
 

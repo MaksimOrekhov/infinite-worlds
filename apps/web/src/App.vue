@@ -1,41 +1,55 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { useReducedMotion } from 'motion-v'
+import { computed, watchEffect } from 'vue'
+import { RouterView, useRoute } from 'vue-router'
+import { usePreferences } from './stores/preferences'
+import { useAdventure } from './stores/adventure'
 
-const serverStatus = ref('Проверяем соединение с сервером…')
+const route = useRoute()
+const preferences = usePreferences()
+const reducedMotion = useReducedMotion()
+const adventure = useAdventure()
+const passport = computed(() =>
+  adventure.view?.id === route.params.campaignId
+    ? adventure.view?.visualPassport
+    : undefined,
+)
+const override = computed(() =>
+  typeof route.params.campaignId === 'string'
+    ? preferences.overrides[route.params.campaignId]
+    : undefined,
+)
+const theme = computed(() =>
+  route.name === 'adventure-preview'
+    ? preferences.theme
+    : route.name === 'adventure'
+      ? (override.value ?? passport.value?.presetId ?? 'neutral')
+      : 'menu',
+)
 
-onMounted(async () => {
-  try {
-    const response = await fetch('/api/health')
-
-    if (!response.ok) {
-      throw new Error(`Health request returned ${response.status}`)
-    }
-
-    const health = await response.json()
-    serverStatus.value =
-      health?.status === 'ok' ? 'Сервер доступен' : 'Сервер недоступен'
-  } catch {
-    serverStatus.value = 'Сервер недоступен'
-  }
+watchEffect(() => {
+  document.documentElement.style.fontSize = preferences.scale + '%'
 })
 </script>
 
 <template>
-  <main>
-    <h1>Infinite Worlds</h1>
-    <p role="status">{{ serverStatus }}</p>
-  </main>
+  <div
+    class="world-shell"
+    :data-theme="theme"
+    :data-variant="
+      route.name === 'adventure' && !override && passport?.schemaVersion === 2
+        ? passport.variantId
+        : undefined
+    "
+    :data-contrast="preferences.highContrast ? 'high' : undefined"
+    :data-scale="preferences.scale"
+    :data-motion="
+      preferences.effects && preferences.speed !== 'instant' && !reducedMotion
+        ? 'on'
+        : 'off'
+    "
+  >
+    <RouterView />
+    <div id="world-overlays" />
+  </div>
 </template>
-
-<style>
-body {
-  margin: 0;
-  font-family: system-ui, sans-serif;
-}
-
-main {
-  max-width: 40rem;
-  margin-inline: auto;
-  padding: clamp(1.5rem, 5vw, 3rem);
-}
-</style>

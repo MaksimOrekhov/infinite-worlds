@@ -1,6 +1,7 @@
 import {
   MAX_SCENE_BLOCKS,
   MAX_SCENE_TEXT_LENGTH,
+  sceneCueSchema,
   visualPassportSchema,
 } from '@infinite-worlds/contracts'
 import { z } from 'zod'
@@ -29,6 +30,7 @@ const relationship = z.strictObject({
 
 export const sceneDraftSchema = z.strictObject({
   title: label,
+  cue: sceneCueSchema.optional(),
   blocks: z
     .array(
       z.discriminatedUnion('type', [
