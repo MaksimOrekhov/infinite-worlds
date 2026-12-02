@@ -517,7 +517,15 @@ export const backgroundGenerations = sqliteTable(
     operationId: text('operation_id').notNull(),
     fence: integer('fence').notNull().default(1),
     state: text('state', {
-      enum: ['sending', 'polling', 'paused', 'staged', 'done', 'failed'],
+      enum: [
+        'sending',
+        'polling',
+        'paused',
+        'staged',
+        'needs_review',
+        'done',
+        'failed',
+      ],
     }).notNull(),
     responseId: text('response_id').unique(),
     requestId: text('request_id'),
@@ -528,6 +536,10 @@ export const backgroundGenerations = sqliteTable(
     autoPolls: integer('auto_polls').notNull().default(0),
     manualPolls: integer('manual_polls').notNull().default(0),
     candidate: text('candidate_json', { mode: 'json' }),
+    candidateExpiresAt: integer('candidate_expires_at'),
+    candidateLimitBytes: integer('candidate_limit_bytes')
+      .notNull()
+      .default(65_536),
   },
   (t) => [
     foreignKey({

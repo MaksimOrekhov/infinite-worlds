@@ -19,6 +19,7 @@ import {
 import {
   createOpenAiProvider,
   financialResponseProblem,
+  parseCampaignCandidate,
   type AiTransportOptions,
 } from '../ai/responses.ts'
 import { type openCampaignStorage } from '../storage/campaign-storage.ts'
@@ -36,7 +37,10 @@ import {
 } from './public-narration.ts'
 import { sceneChoices } from './rules.ts'
 import { validatePlayableCampaign } from './campaign-validation.ts'
-import { type CampaignDefinition } from './campaign-definition.ts'
+import {
+  normalizeCampaignCandidate,
+  type CampaignDefinition,
+} from './campaign-definition.ts'
 
 const creationDeadlineMs = 420_000
 const creationLeaseMs = 20_000
@@ -202,12 +206,15 @@ export function createCampaignCreationService(
                 acceptedUsage,
               )
     let diagnostic: CreationDiagnostic | undefined
-    let candidate: CampaignDefinition | undefined
+    let candidateJson: string | undefined
     if (problem) {
       diagnostic = { ...metadata, ...problem }
     } else {
       try {
-        candidate = provider!.parseBackground(response)
+        candidateJson = provider!.backgroundCandidate(
+          response,
+          row.candidate_limit_bytes,
+        )
       } catch (error) {
         diagnostic = describeCreationProviderFailure(
           metadata,
@@ -250,7 +257,7 @@ export function createCampaignCreationService(
         },
       },
       diagnostic,
-      candidate,
+      candidateJson,
       !identity || !expected || !terminal,
     )
     return false
@@ -303,8 +310,31 @@ export function createCampaignCreationService(
         const remote = background.get(token)
         const { row } = remote
         if (row.state === 'staged') {
-          const definition = remote.checkpoint ?? remote.candidate
-          if (!definition) throw new GameError('invalid_provider_response')
+          let definition = remote.checkpoint
+          let normalizedPassport = false
+          if (!definition) {
+            try {
+              const candidate = background.readCandidate(token)
+              const normalized = normalizeCampaignCandidate(candidate)
+              normalizedPassport = normalized !== candidate
+              definition = parseCampaignCandidate(normalized)
+            } catch (error) {
+              background.retainRejectedCandidate(
+                token,
+                describeCreationProviderFailure(
+                  {
+                    phase,
+                    step: 'validation',
+                    terminal: true,
+                    usageReceived: true,
+                  },
+                  signal,
+                  error,
+                ),
+              )
+              return
+            }
+          }
           let scenario: ReturnType<typeof validatePlayableCampaign>
           try {
             scenario = validatePlayableCampaign(
@@ -313,14 +343,22 @@ export function createCampaignCreationService(
               remote.brief.language,
             )
           } catch {
-            background.close(token, 'invalid_provider_response', {
-              phase,
-              step: 'validation',
-              reason: 'invalid_definition',
-            })
+            if (remote.checkpoint) {
+              background.close(token, 'invalid_provider_response', {
+                phase,
+                step: 'validation',
+                reason: 'invalid_definition',
+              })
+            } else {
+              background.retainRejectedCandidate(token, {
+                phase,
+                step: 'validation',
+                reason: 'invalid_definition',
+              })
+            }
             return
           }
-          background.checkpoint(token, definition)
+          background.checkpoint(token, definition, normalizedPassport)
           phase = 'opening'
           const remaining = row.deadline_at - clock()
           if (
@@ -464,6 +502,7 @@ export function createCampaignCreationService(
 
   function scanRecovery() {
     const { background, finance } = getStorage()
+    background.cleanupExpiredCandidates()
     if (background.needsExpiry()) finance.recover()
     for (const { job_id: id } of background.recoverable()) {
       const token = background.claim(id, false)
@@ -506,6 +545,8 @@ export function createCampaignCreationService(
         (attempt, resumed) => {
           if (!provider || !config) throw new GameError('provider_auth')
           if (!config.budget.work) throw new GameError('budget_exceeded')
+          if (backgroundEnabled && !resumed)
+            storage.background.assertCandidateCapacity()
           funded = storage.finance.reserve(
             attempt,
             campaignProfiles,

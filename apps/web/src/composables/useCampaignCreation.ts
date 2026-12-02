@@ -63,6 +63,8 @@ function describeCreationFailure(
         : describeError(new RequestError(result.error))
   const action = {
     recover_background: 'Можно проверить результат уже отправленной генерации.',
+    candidate_review:
+      'Оплаченный результат сохранён на ограниченный срок. Для продолжения нужно исправить данные мира.',
     edit_reserved:
       'Полный резерв по этой попытке остаётся в бюджете до сверки. Можно вернуться к сохранённой анкете.',
     reconcile: 'Начисление нужно сверить. Повтор пока заблокирован.',

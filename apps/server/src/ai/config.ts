@@ -45,6 +45,9 @@ const effort = z
   .enum(['none', 'low', 'medium', 'high', 'xhigh', 'max'])
   .default('low')
 const model = z.string().refine(isModel)
+export const pilotCandidateBytes = 65_536
+export const maximumCandidateBytes = 196_608
+
 export const campaignProfiles = {
   generate: {
     model: 'gpt-6.2-sol',

@@ -22,11 +22,15 @@ import {
 } from '../storage/finance.ts'
 import {
   campaignProfiles,
+  pilotCandidateBytes,
   type OperationPhase,
   type ModelProfile,
   type OpenAiConfig,
 } from './config.ts'
-import { campaignDefinitionSchema } from '../game/campaign-definition.ts'
+import {
+  campaignDefinitionSchema,
+  type CampaignDefinition,
+} from '../game/campaign-definition.ts'
 import {
   isModel,
   tariffVersion,
@@ -174,7 +178,11 @@ function captureModelOutput(
   )
 }
 
-function readFinal(response: OpenAI.Responses.Response, phase: OperationPhase) {
+function readFinalJson(
+  response: OpenAI.Responses.Response,
+  phase: OperationPhase,
+  candidateBytes = pilotCandidateBytes,
+) {
   const contents = modelContents(response)
   if (
     contents.some(({ type }) => type === 'refusal') ||
@@ -203,7 +211,7 @@ function readFinal(response: OpenAI.Responses.Response, phase: OperationPhase) {
     throw new ResponseFailure({ reason: 'response_shape' })
   if (
     phase === 'generate'
-      ? Buffer.byteLength(content.text) > 65_536
+      ? Buffer.byteLength(content.text) > candidateBytes
       : content.text.length > 32_000
   )
     throw new ResponseFailure({ reason: 'response_shape' })
@@ -213,6 +221,10 @@ function readFinal(response: OpenAI.Responses.Response, phase: OperationPhase) {
   } catch {
     throw new ResponseFailure({ reason: 'response_json' })
   }
+  return { json: content.text, value }
+}
+
+function parseResponseValue(value: unknown, phase: OperationPhase) {
   const parsed = {
     interpret: intentWire,
     narrate: narrationWire,
@@ -237,6 +249,14 @@ function readFinal(response: OpenAI.Responses.Response, phase: OperationPhase) {
     throw new ResponseFailure({ reason: 'response_schema', issues })
   }
   return parsed.data
+}
+
+function readFinal(response: OpenAI.Responses.Response, phase: OperationPhase) {
+  return parseResponseValue(readFinalJson(response, phase).value, phase)
+}
+
+export function parseCampaignCandidate(value: unknown) {
+  return parseResponseValue(value, 'generate') as CampaignDefinition
 }
 
 export function financialResponseProblem(
@@ -673,11 +693,11 @@ export function createOpenAiProvider(
         throw backgroundFailure(error, signal, id)
       }
     },
-    parseBackground(response: OpenAI.Responses.Response) {
-      // readFinal validates against campaignDefinitionSchema for generate.
-      return readFinal(response, 'generate') as z.infer<
-        typeof campaignDefinitionSchema
-      >
+    backgroundCandidate(
+      response: OpenAI.Responses.Response,
+      candidateBytes: number,
+    ) {
+      return readFinalJson(response, 'generate', candidateBytes).json
     },
     async interpret(
       input: InterpretInput,

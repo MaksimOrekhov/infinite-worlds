@@ -3,7 +3,12 @@ import {
   campaignBriefSchema,
   type TurnFailureCode,
 } from '@infinite-worlds/contracts'
-import { type BudgetPolicy, campaignProfiles } from '../ai/config.ts'
+import {
+  type BudgetPolicy,
+  campaignProfiles,
+  pilotCandidateBytes,
+  maximumCandidateBytes,
+} from '../ai/config.ts'
 import {
   type CreationDiagnostic,
   type ProviderRestriction,
@@ -20,6 +25,10 @@ import {
   type createFinance,
 } from './finance.ts'
 import { StorageError } from './errors.ts'
+import { GameError } from '../game/game-error.ts'
+
+const candidateTtlMs = 86_400_000
+const maxPrivateCandidates = 8
 
 export const backgroundLimits = {
   lease: 20_000,
@@ -34,7 +43,14 @@ type Row = {
   campaign_id: string
   operation_id: string
   fence: number
-  state: 'sending' | 'polling' | 'paused' | 'staged' | 'done' | 'failed'
+  state:
+    | 'sending'
+    | 'polling'
+    | 'paused'
+    | 'staged'
+    | 'needs_review'
+    | 'done'
+    | 'failed'
   response_id: string | null
   request_id: string | null
   remote_status: string | null
@@ -44,6 +60,9 @@ type Row = {
   auto_polls: number
   manual_polls: number
   candidate_json: string | null
+  candidate_expires_at: number | null
+  candidate_limit_bytes: number
+  completed_at: number | null
   attempt_no: number
   input_json: string
   checkpoint_json: string | null
@@ -67,7 +86,7 @@ export function createBackgroundGenerations(
 ) {
   const select = db.prepare<[string], Row>(`
     SELECT g.*, j.input_json, j.checkpoint_json, j.lease_until, j.status AS job_status,
-      u.attempt_no, u.owner, u.sent_at, u.input_upper, u.output_limit, u.model AS funded_model, CAST(u.reserved_nano AS TEXT) AS funded_reserve,
+      u.attempt_no, u.owner, u.sent_at, u.completed_at, u.input_upper, u.output_limit, u.model AS funded_model, CAST(u.reserved_nano AS TEXT) AS funded_reserve,
       (SELECT o.operation_id FROM usage_records o WHERE o.job_id = g.job_id
         AND o.attempt_no = u.attempt_no AND o.operation = 'opening'
         AND o.billing_state = 'reserved') AS opening_id
@@ -110,19 +129,79 @@ export function createBackgroundGenerations(
     }
   }
 
+  const expiredCandidates = db.prepare<
+    [number, number],
+    { job_id: string; campaign_id: string; operation_id: string }
+  >(`
+    SELECT g.job_id, g.campaign_id, g.operation_id
+    FROM background_generations g JOIN campaign_jobs j ON j.id = g.job_id
+    JOIN usage_records u ON u.campaign_id = g.campaign_id AND u.operation_id = g.operation_id
+    WHERE g.candidate_json IS NOT NULL AND COALESCE(g.candidate_expires_at, u.completed_at + ${candidateTtlMs}) <= ?
+      AND NOT (j.status = 'pending' AND COALESCE(j.lease_until, 0) > ?)
+  `)
+  function cleanupExpiredCandidates() {
+    const now = clock()
+    if (!expiredCandidates.get(now, now)) return
+    db.transaction(() => {
+      for (const row of expiredCandidates.all(now, now)) {
+        db.prepare(
+          `UPDATE background_generations
+          SET candidate_json = NULL, candidate_expires_at = NULL, state = 'failed' WHERE job_id = ?`,
+        ).run(row.job_id)
+        db.prepare(
+          `UPDATE campaign_jobs SET status = 'failed', lease_until = NULL, error = COALESCE(error, 'interrupted')
+          WHERE id = ? AND status = 'pending' AND checkpoint_json IS NULL`,
+        ).run(row.job_id)
+        db.prepare(
+          `INSERT INTO ai_finance_audit (campaign_id, operation_id, event, detail, created_at)
+          VALUES (?, ?, 'candidate_expired', NULL, ?)`,
+        ).run(row.campaign_id, row.operation_id, now)
+      }
+    }).immediate()
+  }
+
   return {
+    cleanupExpiredCandidates,
+
+    assertCandidateCapacity() {
+      cleanupExpiredCandidates()
+      const now = clock()
+      // startCreation has inserted this job in the enclosing immediate transaction.
+      const count = db
+        .prepare<[number, number], { count: number }>(
+          `
+        SELECT COUNT(*) AS count FROM campaign_jobs j
+        LEFT JOIN background_generations g ON g.job_id = j.id
+        WHERE j.kind = 'creation' AND j.checkpoint_json IS NULL AND (
+          g.candidate_json IS NOT NULL
+          OR (j.status = 'pending' AND j.lease_until > ?)
+          OR (g.state IN ('polling', 'paused') AND g.recover_until > ?)
+        )
+      `,
+        )
+        .get(now, now)!.count
+      if (count > maxPrivateCandidates) throw new GameError('provider_busy')
+    },
+
     begin(
       work: FundedWork<JobAttempt>,
       digest: string,
       verifiedInputCount: number,
       policy: BudgetPolicy,
       deadline: number,
+      candidateBytes = pilotCandidateBytes,
     ) {
       return db
         .transaction(() => {
           const { jobId, campaignId } = work.attempt
           const now = clock()
           if (deadline <= now) throw new StorageError('attempt_inactive')
+          if (
+            !Number.isSafeInteger(candidateBytes) ||
+            candidateBytes < 1 ||
+            candidateBytes > maximumCandidateBytes
+          )
+            throw new StorageError('conflict')
           const { operationId } = finance.dispatch(
             work,
             'generate',
@@ -134,8 +213,8 @@ export function createBackgroundGenerations(
           db.prepare(
             `
           INSERT INTO background_generations
-          (job_id, campaign_id, operation_id, state, deadline_at, recover_until, next_poll_at)
-          VALUES (?, ?, ?, 'sending', ?, ?, ?)
+          (job_id, campaign_id, operation_id, state, deadline_at, recover_until, next_poll_at, candidate_limit_bytes)
+          VALUES (?, ?, ?, 'sending', ?, ?, ?, ?)
         `,
           ).run(
             jobId,
@@ -144,6 +223,7 @@ export function createBackgroundGenerations(
             deadline,
             now + backgroundLimits.recover,
             now + 2000,
+            candidateBytes,
           )
           return { id: jobId, fence: 1 }
         })
@@ -159,6 +239,13 @@ export function createBackgroundGenerations(
             !row ||
             row.job_status === 'ready' ||
             (row.lease_until ?? 0) > now
+          )
+            return
+          if (
+            row.state === 'staged' &&
+            !row.checkpoint_json &&
+            (row.candidate_expires_at ??
+              (row.completed_at ?? 0) + candidateTtlMs) <= now
           )
             return
           if (
@@ -206,13 +293,21 @@ export function createBackgroundGenerations(
         row,
         work: opening(row),
         brief: campaignBriefSchema.parse(JSON.parse(row.input_json)),
-        candidate: row.candidate_json
-          ? campaignDefinitionSchema.parse(JSON.parse(row.candidate_json))
-          : undefined,
         checkpoint: row.checkpoint_json
           ? campaignDefinitionSchema.parse(JSON.parse(row.checkpoint_json))
           : undefined,
       }
+    },
+
+    readCandidate(token: BackgroundOwner): unknown {
+      const row = owned(token)
+      if (
+        row.state !== 'staged' ||
+        row.candidate_json === null ||
+        Buffer.byteLength(row.candidate_json) > row.candidate_limit_bytes
+      )
+        throw new StorageError('conflict')
+      return JSON.parse(row.candidate_json) as unknown
     },
 
     renew(token: BackgroundOwner) {
@@ -302,7 +397,7 @@ export function createBackgroundGenerations(
       token: BackgroundOwner,
       report: ProviderReport,
       diagnostic?: CreationDiagnostic,
-      candidate?: CampaignDefinition,
+      candidateJson?: string,
       conflict = false,
     ) {
       db.transaction(() => {
@@ -316,16 +411,29 @@ export function createBackgroundGenerations(
             'reconciliation',
             'background response identity',
           )
+        if (
+          candidateJson !== undefined &&
+          (Buffer.byteLength(candidateJson) > row.candidate_limit_bytes ||
+            !report.terminal ||
+            !report.usage ||
+            report.outcome !== 'completed' ||
+            conflict)
+        )
+          throw new StorageError('conflict')
         finance.report(row.campaign_id, row.operation_id, row.owner, report)
+        const candidateExpiresAt =
+          candidateJson === undefined ? null : clock() + candidateTtlMs
         db.prepare(
-          'UPDATE background_generations SET state = ?, candidate_json = ?, remote_status = ? WHERE job_id = ?',
+          `UPDATE background_generations
+          SET state = ?, candidate_json = ?, remote_status = ?, candidate_expires_at = ? WHERE job_id = ?`,
         ).run(
-          candidate ? 'staged' : 'failed',
-          candidate ? JSON.stringify(candidate) : null,
+          candidateJson === undefined ? 'failed' : 'staged',
+          candidateJson ?? null,
           report.outcome,
+          candidateExpiresAt,
           token.id,
         )
-        if (!candidate) {
+        if (candidateJson === undefined) {
           const code =
             report.outcome === 'provider_busy'
               ? 'provider_busy'
@@ -373,12 +481,54 @@ export function createBackgroundGenerations(
       }).immediate()
     },
 
-    checkpoint(token: BackgroundOwner, definition: CampaignDefinition) {
+    retainRejectedCandidate(
+      token: BackgroundOwner,
+      diagnostic: CreationDiagnostic,
+    ) {
       db.transaction(() => {
         const row = owned(token)
+        if (row.state !== 'staged' || row.candidate_json === null)
+          throw new StorageError('conflict')
+        db.prepare(
+          "UPDATE background_generations SET state = 'needs_review' WHERE job_id = ?",
+        ).run(token.id)
+        db.prepare(
+          `INSERT INTO ai_finance_audit (campaign_id, operation_id, event, detail, created_at)
+        VALUES (?, ?, 'response_rejected', ?, ?)`,
+        ).run(
+          row.campaign_id,
+          row.operation_id,
+          JSON.stringify({
+            reason: diagnostic.reason,
+            issues: diagnostic.issues,
+          }),
+          clock(),
+        )
+        jobs.fail(attempt(row), 'invalid_provider_response', diagnostic)
+        finance.releaseUnused(opening(row))
+      }).immediate()
+    },
+
+    checkpoint(
+      token: BackgroundOwner,
+      definition: CampaignDefinition,
+      normalizedPassport = false,
+    ) {
+      db.transaction(() => {
+        const row = owned(token)
+        if (normalizedPassport && !row.checkpoint_json)
+          db.prepare(
+            `INSERT INTO ai_finance_audit (campaign_id, operation_id, event, detail, created_at)
+            VALUES (?, ?, 'candidate_normalized', ?, ?)`,
+          ).run(
+            row.campaign_id,
+            row.operation_id,
+            JSON.stringify({ path: ['visualPassport'] }),
+            clock(),
+          )
         if (!row.checkpoint_json) jobs.saveDefinition(attempt(row), definition)
         db.prepare(
-          'UPDATE background_generations SET candidate_json = NULL WHERE job_id = ?',
+          'UPDATE background_generations SET candidate_json = NULL, candidate_expires_at = NULL WHERE job_id = ?',
         ).run(token.id)
       }).immediate()
     },
@@ -391,7 +541,7 @@ export function createBackgroundGenerations(
       db.transaction(() => {
         const row = owned(token)
         db.prepare(
-          "UPDATE background_generations SET state = 'done', candidate_json = NULL WHERE job_id = ?",
+          "UPDATE background_generations SET state = 'done', candidate_json = NULL, candidate_expires_at = NULL WHERE job_id = ?",
         ).run(token.id)
         if (error) {
           jobs.fail(attempt(row), error, diagnostic)

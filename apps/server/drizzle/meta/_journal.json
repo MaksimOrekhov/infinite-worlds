@@ -50,6 +50,13 @@
       "when": 1796215743846,
       "tag": "0006_background_recovery",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1796223128383,
+      "tag": "0007_paid_candidate_retention",
+      "breakpoints": true
     }
   ]
 }

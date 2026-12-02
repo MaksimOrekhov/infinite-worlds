@@ -3,6 +3,7 @@ import {
   failedTurn,
   publicSceneSchema,
   visualVariants,
+  visualPassportSchema,
   type ScenarioKey,
   type TurnFailureCode,
   type TurnRequest,
@@ -141,12 +142,12 @@ export function createTurnService(
       const opening = {
         ...seed,
         id,
-        visualPassport: {
-          schemaVersion: 2 as const,
+        visualPassport: visualPassportSchema.parse({
+          schemaVersion: 2,
           presetId,
           variantId:
             variants[Number.parseInt(id.slice(-2), 16) % variants.length],
-        },
+        }),
         scene: {
           title: seed.settings.title,
           blocks: [
