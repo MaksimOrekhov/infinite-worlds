@@ -7,7 +7,14 @@ import {
   type TurnFailureCode,
   type TurnRequest,
   type TurnStatus,
+  type TurnProgress,
 } from '@infinite-worlds/contracts'
+import { type OpenAiConfig } from '../ai/config.ts'
+import {
+  createOpenAiProvider,
+  type AiTransportOptions,
+} from '../ai/responses.ts'
+import { type FundedTurn } from '../storage/finance.ts'
 import { type openCampaignStorage } from '../storage/campaign-storage.ts'
 import {
   campaignSettingsSchema,
@@ -26,6 +33,10 @@ import {
   providerNarrationInput,
   type NarrativeProvider,
 } from './narrative.ts'
+import {
+  preparePublicNarration,
+  publicNarrativeContext,
+} from './public-narration.ts'
 import { resolveTurn } from './resolve-turn.ts'
 import { conflictResolved, sceneChoices, visibleTargets } from './rules.ts'
 
@@ -34,6 +45,8 @@ type Settings = {
   clock?: () => number
   deadlineMs?: number
   leaseMs?: number
+  openAi?: OpenAiConfig
+  aiTransport?: AiTransportOptions
 }
 
 function stopWaiting<T>(operation: () => Promise<T>, signal: AbortSignal) {
@@ -61,12 +74,52 @@ export function createTurnService(
   const provider = settings.provider ?? mockNarrative
   const clock = settings.clock ?? Date.now
   const shutdown = new AbortController()
-  const active = new Set<Promise<void>>()
+  const active = new Set<Promise<unknown>>()
+  const config = settings.openAi
+  const ai = config && createOpenAiProvider(config, settings.aiTransport)
+  const progress = new Map<string, TurnProgress>()
+  const listeners = new Map<string, Set<(event: TurnProgress) => void>>()
+
+  function track<T>(task: Promise<T>) {
+    active.add(task)
+    void task.then(
+      () => active.delete(task),
+      () => active.delete(task),
+    )
+    return task
+  }
 
   return {
+    hasVerifiedCounts: ai?.hasVerifiedCounts ?? false,
     async stop() {
       shutdown.abort()
-      await Promise.all(active)
+      let timeout: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          Promise.allSettled([...active]),
+          new Promise<void>((resolve) => {
+            timeout = setTimeout(resolve, 3000)
+          }),
+        ])
+      } finally {
+        clearTimeout(timeout)
+      }
+    },
+    progress(
+      campaignId: string,
+      key: string,
+      listener: (event: TurnProgress) => void,
+    ) {
+      const id = campaignId + ':' + key
+      const callbacks = listeners.get(id) ?? new Set()
+      callbacks.add(listener)
+      listeners.set(id, callbacks)
+      const current = progress.get(id)
+      if (current) listener(current)
+      return () => {
+        callbacks.delete(listener)
+        if (!callbacks.size) listeners.delete(id)
+      }
     },
     createCampaign(scenarioKey: ScenarioKey) {
       const scenario = findScenario(scenarioKey, 1)
@@ -110,13 +163,36 @@ export function createTurnService(
       campaignId: string,
       request: TurnRequest,
     ): Promise<TurnStatus> {
-      const deadline = clock() + (settings.deadlineMs ?? 10_000)
+      const deadline =
+        clock() + (config?.deadlineMs ?? settings.deadlineMs ?? 10_000)
       if (shutdown.signal.aborted) throw new GameError('temporary')
       const storage = getStorage()
+      if (config) storage.finance.recover()
+      let funded: FundedTurn | undefined
+      const leaseMs = config?.leaseMs ?? settings.leaseMs ?? 15_000
+      const initialLease = config
+        ? Math.min(leaseMs, deadline - clock())
+        : leaseMs
+      if (initialLease <= 0) throw new GameError('temporary')
       const reservation = storage.reserveTurn(
         campaignId,
         request,
-        settings.leaseMs ?? 15_000,
+        initialLease,
+        config
+          ? (attempt) => {
+              storage.finance.configure(config.budget)
+              if (!ai?.hasVerifiedCounts)
+                throw new GameError('input_unverified')
+              funded = storage.finance.reserve(
+                attempt,
+                config.profiles,
+                request.action.type === 'choose'
+                  ? ['narrate']
+                  : ['interpret', 'narrate'],
+                config.budget,
+              )
+            }
+          : undefined,
       )
       if (reservation.status === 'failed') {
         return failedTurn(reservation.code ?? 'action_rejected')
@@ -124,138 +200,221 @@ export function createTurnService(
       if (reservation.status !== 'reserved') return reservation
 
       const { attempt } = reservation
+      const id = campaignId + ':' + request.idempotencyKey
+      let leaseUntil = reservation.leaseUntil
+      const expiresAt = config ? deadline : Math.min(deadline, leaseUntil)
       const timer = new AbortController()
       const signal = AbortSignal.any([shutdown.signal, timer.signal])
-      const expiresAt = Math.min(deadline, reservation.leaseUntil)
       const timeout = setTimeout(
         () => timer.abort(),
         Math.max(0, expiresAt - clock()),
       )
+      const heartbeat =
+        config &&
+        setInterval(() => {
+          try {
+            leaseUntil = storage.renewTurn(attempt, leaseMs, deadline)
+          } catch {
+            timer.abort()
+          }
+        }, config.renewMs)
       const checkDeadline = () => {
-        if (signal.aborted || clock() >= expiresAt)
+        if (signal.aborted || clock() >= expiresAt || clock() >= leaseUntil)
           throw new GameError('temporary')
       }
-      const { promise: finished, resolve } = Promise.withResolvers<void>()
-      active.add(finished)
+      let sequence = 0
+      const publish = (stage: TurnProgress['stage']) => {
+        if (!config || (progress.get(id)?.attempt ?? 0) > attempt.attemptNo)
+          return
+        const update = {
+          attempt: attempt.attemptNo,
+          sequence: sequence++,
+          stage,
+        }
+        progress.set(id, update)
+        for (const listener of listeners.get(id) ?? []) listener(update)
+      }
 
-      try {
-        checkDeadline()
-        const snapshot = storage.loadWorld(campaignId, attempt)
-        if (!snapshot) throw new StorageError('campaign_missing')
-        const game = campaignSettingsSchema.parse(
-          snapshot.campaign.settings,
-        ).scenario
-        const scenario = game && findScenario(game.key, game.version)
-        if (!scenario) throw new GameError('unsupported_campaign')
-        const world: GameWorld = snapshot
-        if (conflictResolved(world, scenario))
-          throw new GameError('action_rejected')
-        const action = request.action
-        let plan
-        if (action.type === 'choose') {
-          const scene = publicSceneSchema.safeParse(
+      async function execute(): Promise<TurnStatus> {
+        try {
+          checkDeadline()
+          const snapshot = storage.loadWorld(campaignId, attempt)
+          if (!snapshot) throw new StorageError('campaign_missing')
+          const game = campaignSettingsSchema.parse(
+            snapshot.campaign.settings,
+          ).scenario
+          const scenario = game && findScenario(game.key, game.version)
+          if (!scenario) throw new GameError('unsupported_campaign')
+          const world: GameWorld = snapshot
+          if (conflictResolved(world, scenario))
+            throw new GameError('action_rejected')
+          const previousScene = publicSceneSchema.safeParse(
             snapshot.confirmedScene?.scene,
           )
-          if (
-            !scene.success ||
-            scene.data.worldVersion !== request.expectedWorldVersion ||
-            !scene.data.choices.some(({ id }) => id === action.choiceId)
-          ) {
-            throw new GameError('action_rejected')
-          }
-          const configured = choicePlansSchema.safeParse(
-            snapshot.confirmedScene?.choicePlans,
+          const context = publicNarrativeContext(
+            world,
+            scenario.seed.settings.language,
+            previousScene.success ? previousScene.data : undefined,
           )
-          plan = configured.success
-            ? configured.data.find(({ id }) => id === action.choiceId)?.plan
-            : undefined
-          if (!plan) throw new GameError('action_rejected')
-        } else {
-          const input = {
-            text: action.text,
-            targets: visibleTargets(world, scenario),
+          const action = request.action
+          let plan
+          if (action.type === 'choose') {
+            const scene = publicSceneSchema.safeParse(
+              snapshot.confirmedScene?.scene,
+            )
+            if (
+              !scene.success ||
+              scene.data.worldVersion !== request.expectedWorldVersion ||
+              !scene.data.choices.some(({ id }) => id === action.choiceId)
+            ) {
+              throw new GameError('action_rejected')
+            }
+            const configured = choicePlansSchema.safeParse(
+              snapshot.confirmedScene?.choicePlans,
+            )
+            plan = configured.success
+              ? configured.data.find(({ id }) => id === action.choiceId)?.plan
+              : undefined
+            if (!plan) throw new GameError('action_rejected')
+          } else {
+            const input = {
+              text: action.text,
+              targets: visibleTargets(world, scenario),
+            }
+            publish('interpreting')
+            plan = parseIntent(
+              await stopWaiting(
+                () =>
+                  ai && funded
+                    ? track(
+                        ai.interpret(
+                          { ...input, context },
+                          funded,
+                          storage.finance,
+                          signal,
+                        ),
+                      )
+                    : provider.interpret(input, signal),
+                signal,
+              ),
+            )
           }
-          plan = parseIntent(
-            await stopWaiting(() => provider.interpret(input, signal), signal),
-          )
-        }
 
-        checkDeadline()
-        const result = resolveTurn(world, scenario, plan, attempt.turnId)
-        const narrative = narrationInput(result.outcomes)
-        const narrationRequest = providerNarrationInput(narrative)
-        const locationId = result.world.campaign.playerLocationId
-        checkDeadline()
-        const blocks = narrationBlocks(
-          narrative,
-          await stopWaiting(
-            () => provider.narrate(narrationRequest, signal),
-            signal,
-          ),
-          locationId ? 1 : 0,
-        )
-        if (locationId) blocks.unshift({ type: 'location', locationId })
-        const { choices, choicePlans } = sceneChoices(result.world, scenario)
-        const scene: SceneDraft = {
-          title: scenario.seed.settings.title,
-          blocks,
-          choices,
-          ...(result.outcomes.some(
-            ({ visibility, ...outcome }) =>
-              visibility === 'required' &&
-              'kind' in outcome &&
-              outcome.kind === 'completed',
-          ) && { cue: { schemaVersion: 1, effect: 'transmission' } }),
-        }
-        checkDeadline()
+          publish('checking')
+          checkDeadline()
+          publish('simulating')
+          const result = resolveTurn(world, scenario, plan, attempt.turnId)
+          const locationId = result.world.campaign.playerLocationId
+          checkDeadline()
+          publish('narrating')
+          let blocks: SceneDraft['blocks']
+          if (ai && funded) {
+            const narration = preparePublicNarration(
+              result.world,
+              result.outcomes,
+              context,
+              snapshot.facts,
+            )
+            const draft = await stopWaiting(
+              () =>
+                track(
+                  ai.narrate(narration.input, funded!, storage.finance, signal),
+                ),
+              signal,
+            )
+            publish('validating')
+            blocks = narration.render(draft).blocks
+          } else {
+            const narrative = narrationInput(result.outcomes)
+            const narrationRequest = providerNarrationInput(narrative)
+            blocks = narrationBlocks(
+              narrative,
+              await stopWaiting(
+                () => provider.narrate(narrationRequest, signal),
+                signal,
+              ),
+              locationId ? 1 : 0,
+            )
+            if (locationId) blocks.unshift({ type: 'location', locationId })
+          }
+          const { choices, choicePlans } = sceneChoices(result.world, scenario)
+          const scene: SceneDraft = {
+            title: scenario.seed.settings.title,
+            blocks,
+            choices,
+            ...(result.outcomes.some(
+              ({ visibility, ...outcome }) =>
+                visibility === 'required' &&
+                'kind' in outcome &&
+                outcome.kind === 'completed',
+            ) && { cue: { schemaVersion: 1, effect: 'transmission' } }),
+          }
+          checkDeadline()
 
-        return {
-          status: 'committed',
-          scene: storage.commitTurn(
-            attempt,
-            {
-              gameTick: result.world.campaign.gameTick,
-              events: result.events,
-              changes: result.changes,
-              scene,
-              choicePlans,
-            },
-            expiresAt,
-          ),
-        }
-      } catch (error) {
-        if (clock() >= reservation.leaseUntil) return failedTurn('interrupted')
-        if (
-          error instanceof StorageError &&
-          (error.code === 'version_conflict' ||
-            (error.code === 'attempt_inactive' && clock() < expiresAt))
-        ) {
-          throw error
-        }
-        let code: TurnFailureCode = 'temporary'
-        if (shutdown.signal.aborted) code = 'interrupted'
-        else if (!signal.aborted && clock() < expiresAt) {
-          if (error instanceof GameError) code = error.code
-          else if (error instanceof StorageError) code = 'storage_unavailable'
-        }
-        try {
-          storage.failTurn(attempt, code)
-        } catch (failure) {
+          publish('saving')
+          return {
+            status: 'committed',
+            scene: storage.commitTurn(
+              attempt,
+              {
+                gameTick: result.world.campaign.gameTick,
+                events: result.events,
+                changes: result.changes,
+                scene,
+                choicePlans,
+              },
+              expiresAt,
+            ),
+          }
+        } catch (error) {
+          if (clock() >= leaseUntil) return failedTurn('interrupted')
           if (
-            failure instanceof StorageError &&
-            failure.code === 'attempt_inactive' &&
-            clock() >= reservation.leaseUntil
+            error instanceof StorageError &&
+            (error.code === 'version_conflict' ||
+              (error.code === 'attempt_inactive' && clock() < expiresAt))
           ) {
-            return failedTurn('interrupted')
+            throw error
           }
-          throw failure
+          let code: TurnFailureCode = 'temporary'
+          if (shutdown.signal.aborted) code = 'interrupted'
+          else if (!signal.aborted && clock() < expiresAt) {
+            if (error instanceof GameError) code = error.code
+            else if (error instanceof StorageError) code = 'storage_unavailable'
+          }
+          try {
+            storage.failTurn(attempt, code)
+          } catch (failure) {
+            if (
+              failure instanceof StorageError &&
+              failure.code === 'attempt_inactive' &&
+              clock() >= leaseUntil
+            ) {
+              return failedTurn('interrupted')
+            }
+            throw failure
+          }
+          return failedTurn(code)
+        } finally {
+          clearTimeout(timeout)
+          clearInterval(heartbeat)
+          if (funded) {
+            try {
+              storage.finance.releaseUnused(funded)
+            } catch {
+              /* Reaped from the durable ledger after expiry. */
+            }
+          }
+          publish('finished')
+          if (progress.get(id)?.attempt === attempt.attemptNo)
+            progress.delete(id)
         }
-        return failedTurn(code)
-      } finally {
-        clearTimeout(timeout)
-        resolve()
-        active.delete(finished)
       }
+      if (!config) return await track(execute())
+      publish('processing')
+      void track(Promise.resolve().then(execute)).catch(() => {
+        // The persisted attempt remains recoverable if finalization failed.
+      })
+      return { status: 'pending' }
     },
   }
 }

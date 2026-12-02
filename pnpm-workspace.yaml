@@ -7,3 +7,5 @@ strictPeerDependencies: true
 
 allowBuilds:
   esbuild: false
+minimumReleaseAgeExclude:
+  - openai@7.68.0

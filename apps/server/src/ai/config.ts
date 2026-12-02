@@ -1,0 +1,142 @@
+import { z } from 'zod'
+import { isModel, tariffs, tariffVersion, type ModelId } from './pricing.ts'
+
+export type AiPhase = 'interpret' | 'narrate'
+export type ModelProfile = {
+  model: ModelId
+  effort: 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+  input: number
+  output: number
+}
+export type BudgetPolicy = {
+  request: bigint
+  turn: bigint
+  campaign: bigint
+  application: bigint
+  maxAttempts: number
+  concurrency: number
+}
+export type OpenAiConfig = {
+  mode: 'openai'
+  key: string
+  profiles: Record<AiPhase, ModelProfile>
+  budget: BudgetPolicy
+  deadlineMs: number
+  callMs: number
+  connectMs: number
+  idleMs: number
+  leaseMs: number
+  renewMs: number
+  verifiedCountsFile?: string
+  countTerms?: string
+}
+export type AiConfig = { mode: 'mock' } | OpenAiConfig
+
+const bounded = (fallback: number, maximum: number) =>
+  z.coerce.number().int().positive().max(maximum).default(fallback)
+const money = z
+  .string()
+  .regex(/^[1-9][0-9]{0,15}$/u)
+  .transform(BigInt)
+const effort = z
+  .enum(['none', 'low', 'medium', 'high', 'xhigh', 'max'])
+  .default('low')
+const model = z.string().refine(isModel)
+const openAi = z.object({
+  OPENAI_API_KEY: z.string().trim().min(1),
+  IW_OPENAI_TARIFF: z.literal(tariffVersion),
+  IW_OPENAI_INTERPRET_MODEL: model.default('gpt-6-luna'),
+  IW_OPENAI_NARRATE_MODEL: model.default('gpt-6.1-terra'),
+  IW_OPENAI_INTERPRET_EFFORT: effort,
+  IW_OPENAI_NARRATE_EFFORT: effort,
+  IW_OPENAI_INPUT_TOKENS: bounded(4096, 4096),
+  IW_OPENAI_INTERPRET_OUTPUT: bounded(1024, 1024),
+  IW_OPENAI_NARRATE_OUTPUT: bounded(2048, 2048),
+  IW_OPENAI_CALL_MS: bounded(25_000, 25_000),
+  IW_OPENAI_CONNECT_MS: bounded(5_000, 5_000),
+  IW_OPENAI_IDLE_MS: bounded(15_000, 15_000),
+  IW_OPENAI_DEADLINE_MS: bounded(60_000, 60_000),
+  IW_OPENAI_LEASE_MS: bounded(20_000, 20_000),
+  IW_OPENAI_RENEW_MS: bounded(5_000, 5_000),
+  IW_OPENAI_MAX_ATTEMPTS: bounded(2, 2),
+  IW_OPENAI_CONCURRENCY: bounded(1, 1),
+  IW_OPENAI_REQUEST_NANOUSD: money,
+  IW_OPENAI_TURN_NANOUSD: money,
+  IW_OPENAI_CAMPAIGN_NANOUSD: money,
+  IW_OPENAI_APPLICATION_NANOUSD: money,
+  IW_OPENAI_TOKEN_COUNT_TERMS: z.string().trim().min(8).max(500).optional(),
+  IW_OPENAI_TOKEN_COUNT_POLICY: z.literal('verified-free').optional(),
+  IW_OPENAI_VERIFIED_COUNTS_FILE: z.string().min(1).optional(),
+})
+
+export function loadAiConfig(env: NodeJS.ProcessEnv): AiConfig {
+  if (
+    env.IW_NARRATIVE_PROVIDER === undefined ||
+    env.IW_NARRATIVE_PROVIDER === 'mock'
+  ) {
+    return { mode: 'mock' }
+  }
+  if (
+    env.IW_NARRATIVE_PROVIDER !== 'openai' ||
+    (env.IW_OPENAI_TIER !== undefined && env.IW_OPENAI_TIER !== 'default')
+  )
+    throw new Error('Unsupported narrative provider or service tier')
+  const parsed = openAi.safeParse(env)
+  if (!parsed.success) {
+    throw new Error(
+      'Invalid OpenAI settings: ' +
+        parsed.error.issues.map(({ path }) => path.join('.')).join(', '),
+    )
+  }
+  const options = parsed.data
+  if (
+    Boolean(options.IW_OPENAI_TOKEN_COUNT_POLICY) !==
+    Boolean(options.IW_OPENAI_TOKEN_COUNT_TERMS)
+  )
+    throw new Error(
+      'OpenAI token count requires explicit verified pricing terms',
+    )
+  const profiles: OpenAiConfig['profiles'] = {
+    interpret: {
+      model: options.IW_OPENAI_INTERPRET_MODEL,
+      effort: options.IW_OPENAI_INTERPRET_EFFORT,
+      input: options.IW_OPENAI_INPUT_TOKENS,
+      output: options.IW_OPENAI_INTERPRET_OUTPUT,
+    },
+    narrate: {
+      model: options.IW_OPENAI_NARRATE_MODEL,
+      effort: options.IW_OPENAI_NARRATE_EFFORT,
+      input: options.IW_OPENAI_INPUT_TOKENS,
+      output: options.IW_OPENAI_NARRATE_OUTPUT,
+    },
+  }
+  for (const profile of Object.values(profiles)) {
+    const allowed: readonly string[] = tariffs[profile.model].efforts
+    if (!allowed.includes(profile.effort))
+      throw new Error('Unsupported OpenAI reasoning effort')
+  }
+  if (options.IW_OPENAI_RENEW_MS >= options.IW_OPENAI_LEASE_MS) {
+    throw new Error('OpenAI lease heartbeat must be shorter than its lease')
+  }
+  return {
+    mode: 'openai',
+    key: options.OPENAI_API_KEY,
+    profiles,
+    budget: {
+      request: options.IW_OPENAI_REQUEST_NANOUSD,
+      turn: options.IW_OPENAI_TURN_NANOUSD,
+      campaign: options.IW_OPENAI_CAMPAIGN_NANOUSD,
+      application: options.IW_OPENAI_APPLICATION_NANOUSD,
+      maxAttempts: options.IW_OPENAI_MAX_ATTEMPTS,
+      concurrency: options.IW_OPENAI_CONCURRENCY,
+    },
+    deadlineMs: options.IW_OPENAI_DEADLINE_MS,
+    callMs: options.IW_OPENAI_CALL_MS,
+    connectMs: options.IW_OPENAI_CONNECT_MS,
+    idleMs: options.IW_OPENAI_IDLE_MS,
+    leaseMs: options.IW_OPENAI_LEASE_MS,
+    renewMs: options.IW_OPENAI_RENEW_MS,
+    verifiedCountsFile: options.IW_OPENAI_VERIFIED_COUNTS_FILE,
+    countTerms: options.IW_OPENAI_TOKEN_COUNT_TERMS,
+  }
+}

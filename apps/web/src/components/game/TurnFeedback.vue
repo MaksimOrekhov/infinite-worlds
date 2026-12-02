@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { type TurnProgress } from '@infinite-worlds/contracts'
 import { CircleCheck, Clock3, Search } from '@lucide/vue'
 import { computed } from 'vue'
 
@@ -6,6 +7,7 @@ const props = defineProps<{
   phase: keyof typeof statuses | 'idle' | 'loading' | 'ready'
   recovery?: 'unknown' | 'pending' | 'committed' | 'failed' | 'rejected'
   error: string
+  progress?: TurnProgress
 }>()
 defineEmits<{ retry: []; edit: [] }>()
 
@@ -20,6 +22,16 @@ const status = computed(() => {
     return statuses[phase]
   return undefined
 })
+const stageText = {
+  processing: 'Ход обрабатывается…',
+  interpreting: 'Интерпретируем действие…',
+  checking: 'Проверяем игровые правила…',
+  simulating: 'Симулируем ход…',
+  narrating: 'Создаём повествование…',
+  validating: 'Проверяем сцену…',
+  saving: 'Сохраняем сцену…',
+  finished: 'Проверяем результат хода…',
+}
 const retryLabels = {
   unknown: 'Проверить и повторить',
   failed: 'Проверить и повторить',
@@ -55,7 +67,9 @@ const context = computed(() => {
       :size="17"
       aria-hidden="true"
     />
-    {{ status.text }}
+    {{
+      phase === 'pending' && progress ? stageText[progress.stage] : status.text
+    }}
   </p>
   <div
     v-else-if="error"

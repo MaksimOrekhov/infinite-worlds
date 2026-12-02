@@ -101,6 +101,7 @@ export const turns = sqliteTable(
       enum: ['interrupted', 'temporary', 'rejected'],
     }),
     failureDetail: text('failure_detail'),
+    aiFailureDetail: text('ai_failure_detail'),
     createdAt: integer('created_at').notNull(),
     updatedAt: integer('updated_at').notNull(),
   },
@@ -377,6 +378,38 @@ export const usageRecords = sqliteTable(
     provider: text('provider').notNull(),
     model: text('model'),
     status: text('status', { enum: ['recorded', 'unknown'] }).notNull(),
+    operation: text('operation', { enum: ['interpret', 'narrate'] }),
+    billingState: text('billing_state', {
+      enum: [
+        'reserved',
+        'dispatching',
+        'unknown',
+        'unpriced',
+        'settled',
+        'not_charged',
+      ],
+    }),
+    owner: text('owner'),
+    requestDigest: text('request_digest'),
+    actualModel: text('actual_model'),
+    serviceTier: text('service_tier'),
+    tariffVersion: text('tariff_version'),
+    reservedNano: integer('reserved_nano'),
+    actualNano: integer('actual_nano'),
+    inputUpper: integer('input_upper'),
+    outputLimit: integer('output_limit'),
+    cacheWrite30m: integer('cache_write_30m'),
+    cacheWrite12h: integer('cache_write_12h'),
+    firstOutputMs: integer('first_output_ms'),
+    firstTextMs: integer('first_text_ms'),
+    latencyMs: integer('latency_ms'),
+    result: text('result'),
+    providerRequestId: text('provider_request_id'),
+    providerResponseId: text('provider_response_id'),
+    reportDigest: text('report_digest'),
+    sentAt: integer('sent_at'),
+    completedAt: integer('completed_at'),
+    slotHeld: integer('slot_held').notNull().default(0),
     inputTokens: integer('input_tokens'),
     cachedInputTokens: integer('cached_input_tokens'),
     outputTokens: integer('output_tokens'),
@@ -385,6 +418,11 @@ export const usageRecords = sqliteTable(
   },
   (t) => [
     primaryKey({ columns: [t.campaignId, t.id] }),
+    uniqueIndex('usage_attempt_operation')
+      .on(t.campaignId, t.turnId, t.attemptNo, t.operation)
+      .where(sql`${t.operation} IS NOT NULL`),
+    index('usage_billing_state').on(t.billingState, t.slotHeld),
+    index('usage_campaign_turn').on(t.campaignId, t.turnId),
     unique().on(t.campaignId, t.operationId),
     foreignKey({
       columns: [t.campaignId, t.turnId],
@@ -403,3 +441,19 @@ export const usageRecords = sqliteTable(
     ),
   ],
 )
+
+export const aiBudget = sqliteTable('ai_budget', {
+  id: integer('id').primaryKey(),
+  policy: text('policy').notNull(),
+  blocked: text('blocked'),
+  retryAfter: integer('retry_after').notNull().default(0),
+})
+
+export const aiFinanceAudit = sqliteTable('ai_finance_audit', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  campaignId: text('campaign_id'),
+  operationId: text('operation_id'),
+  event: text('event').notNull(),
+  detail: text('detail'),
+  createdAt: integer('created_at').notNull(),
+})

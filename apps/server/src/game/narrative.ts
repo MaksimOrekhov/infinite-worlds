@@ -20,7 +20,7 @@ const narrationDraft = z.strictObject({
     .max(12),
 })
 
-type NarrationInput = {
+export type NarrationInput = {
   outcomes: {
     id: string
     required: boolean
@@ -29,8 +29,10 @@ type NarrationInput = {
 }
 type BlockReference =
   { type: 'dialogue'; npcId: string } | { type: 'clue'; factId: string }
-type NarrationPlan = {
+export type NarrationPlan = {
   outcomes: (NarrationInput['outcomes'][number] & {
+    kind: Exclude<Outcome, { visibility: 'private' }>['kind']
+    detail?: string
     reference?: BlockReference
   })[]
 }
@@ -81,6 +83,8 @@ export function narrationInput(outcomes: readonly Outcome[]): NarrationPlan {
       return [
         {
           id: outcome.id,
+          kind: outcome.kind,
+          detail: outcome.detail,
           required: outcome.visibility === 'required',
           templates: [{ id: stableId(outcome.id, 'standard'), text: wording }],
           reference,
@@ -120,13 +124,25 @@ export function narrationBlocks(
     lastIndex = index
   }
 
+  return assembleNarration(input, selections, reservedBlocks).blocks
+}
+
+function assembleNarration(
+  input: NarrationPlan,
+  selections: ReadonlyMap<string, string>,
+  reservedBlocks: number,
+) {
   function assemble(includeOptional: boolean) {
     const blocks: SceneDraft['blocks'] = []
+    const rendered = new Set<string>()
+    const fallback = new Set<string>()
     for (const { id, required, templates, reference } of input.outcomes) {
       if (!required && !includeOptional) continue
-      const line =
-        selections.get(id) ?? (required ? templates[0].text : undefined)
+      const selected = selections.get(id)
+      const line = selected ?? (required ? templates[0].text : undefined)
       if (!line) continue
+      rendered.add(id)
+      if (!selected) fallback.add(id)
       if (reference?.type === 'clue') {
         blocks.push(reference)
         continue
@@ -146,15 +162,170 @@ export function narrationBlocks(
         blocks.push({ type: 'description', text: line })
       }
     }
-    return blocks
+    return { blocks, rendered, fallback }
   }
 
   const capacity = MAX_SCENE_BLOCKS - reservedBlocks
-  const chosenBlocks = assemble(true)
-  if (chosenBlocks.length <= capacity) return chosenBlocks
-  const requiredBlocks = assemble(false)
-  if (requiredBlocks.length > capacity) throw new GameError('turn_limit')
-  return requiredBlocks
+  const chosen = assemble(true)
+  if (chosen.blocks.length <= capacity) return chosen
+  const required = assemble(false)
+  if (required.blocks.length > capacity) throw new GameError('turn_limit')
+  return required
+}
+
+type NarrationOutcome = NarrationPlan['outcomes'][number]
+export type CreativeDraft = { lines: { outcomeId: string; text: string }[] }
+
+const failureKinds = new Set(['blocked', 'skipped', 'assignmentFailed'])
+const entityKinds = new Set([
+  'moved',
+  'observed',
+  'departed',
+  'arrived',
+  'npcDied',
+])
+const negativeOutcome =
+  /не (?:удал|смог|получ|поддал|стал|откр|выполн|заверш|принял|пош[её]л|продвин)|нельзя|безуспеш|отказ|неудач|невозмож|недоступ|пропущ|пропуст|преград|заперт|провал/iu
+const successClaim =
+  /удал(?:ось|ся|ась)|успешн|получил|добыл|выдал|откры[лт]|заверш[ие]|выполнил|вош[её]л|добрал|разгад|обнаружил/giu
+
+function bearsAnchor(text: string, detail?: string) {
+  const anchors = normalize(detail ?? '').match(/\p{L}{4,}/gu) ?? []
+  if (!anchors.length) {
+    const short = normalize(detail ?? '').match(/\p{L}{3}/u)?.[0]
+    return Boolean(short && text.includes(short))
+  }
+  return anchors.some((word) =>
+    text.includes(word.slice(0, Math.max(3, word.length - 2))),
+  )
+}
+
+function assertsSuccess(text: string) {
+  return [...text.matchAll(successClaim)].some(({ index }) => {
+    const before = text.slice(0, index)
+    return !/(?:^|[^\p{L}])не\s+(?:\p{L}+\s+)?$/u.test(before)
+  })
+}
+
+function usableLine(
+  outcome: NarrationOutcome,
+  text: string,
+  hiddenPhrases: readonly string[],
+) {
+  // The actual clue is projected from the player's knowledge by the server.
+  if (
+    outcome.reference?.type === 'clue' ||
+    /[<>]|(?:https?:\/\/|www\.|javascript:|data:)|[\p{Cc}&&[^\n\t]]/iv.test(
+      text,
+    )
+  )
+    return false
+  const normalized = normalize(text)
+  if (hiddenPhrases.some((phrase) => normalized.includes(phrase))) return false
+
+  const { kind, detail } = outcome
+  // Check visible contradictions for the specific outcome. These are conservative
+  // checks for obvious claims, not a proof of the truth of arbitrary prose.
+  if (
+    kind !== 'npcDied' &&
+    /(?:убил|убит|погиб|воскрес|был м[её]ртв)/iu.test(text)
+  )
+    return false
+  if (
+    /(?<!\p{L})(?:получил[аи]?|добыл[аи]?|подобрал[аи]?)(?!\p{L})[^.!?]{0,40}(?:предмет|оружи|артефакт|ключ|пропуск)/iu.test(
+      text,
+    )
+  )
+    return false
+  if (
+    kind !== 'resolved' &&
+    /(?:тайна|загадка)\s+(?:наконец\s+|уже\s+)?раскрыта|раскрыл[аи]?\s+(?:тайну|загадку)|разгадал[аи]?\s+(?:тайну|загадку)/iu.test(
+      text,
+    )
+  )
+    return false
+  if (failureKinds.has(kind))
+    return (
+      negativeOutcome.test(text) &&
+      !assertsSuccess(normalized) &&
+      (kind !== 'assignmentFailed' ||
+        !detail ||
+        bearsAnchor(normalized, detail))
+    )
+  if (entityKinds.has(kind))
+    return bearsAnchor(normalized, detail) && !negativeOutcome.test(text)
+  if (kind === 'assigned')
+    return (
+      bearsAnchor(normalized, detail) &&
+      /принял|соглас|взял|приступ|отправил|поручи/iu.test(text) &&
+      !negativeOutcome.test(text)
+    )
+  if (kind === 'completed')
+    return (
+      bearsAnchor(normalized, detail) &&
+      /заверш|закончи|выполн|готов|удал|результат|сверил|проверил/iu.test(
+        text,
+      ) &&
+      !negativeOutcome.test(text)
+    )
+  if (kind === 'resolved')
+    return (
+      /разгад|ответ|тайн|загад|кусоч|ясн|встал[оиа]? на (?:свои )?места/iu.test(
+        text,
+      ) && !negativeOutcome.test(text)
+    )
+  return true
+}
+
+export function creativeNarration(
+  plan: NarrationPlan,
+  draft: CreativeDraft,
+  reservedBlocks: number,
+  hiddenPhrases: readonly string[] = [],
+) {
+  const hidden = hiddenPhrases.map(normalize).filter(Boolean)
+  const selections = new Map<string, string>()
+  let index = -1
+  for (const { outcomeId, text } of draft.lines) {
+    const next = plan.outcomes.findIndex(({ id }) => id === outcomeId)
+    if (next <= index) throw new GameError('invalid_provider_response')
+    index = next
+    if (usableLine(plan.outcomes[next], text, hidden))
+      selections.set(outcomeId, text)
+  }
+
+  const { blocks, rendered, fallback } = assembleNarration(
+    plan,
+    selections,
+    reservedBlocks,
+  )
+  let accepted = 0
+  let replaced = 0
+  for (const { outcomeId } of draft.lines) {
+    if (fallback.has(outcomeId)) replaced++
+    else if (rendered.has(outcomeId)) accepted++
+  }
+  const required = plan.outcomes.filter(({ required }) => required).length
+  return {
+    blocks,
+    stats: {
+      accepted,
+      rejected: draft.lines.length - accepted - replaced,
+      replaced,
+      fallback: fallback.size,
+      required,
+      fallbackRate: required ? fallback.size / required : 0,
+    },
+  }
+}
+
+export function creativeNarrationBlocks(
+  plan: NarrationPlan,
+  draft: CreativeDraft,
+  reservedBlocks: number,
+  hiddenPhrases?: readonly string[],
+) {
+  return creativeNarration(plan, draft, reservedBlocks, hiddenPhrases).blocks
 }
 
 function normalize(text: string) {

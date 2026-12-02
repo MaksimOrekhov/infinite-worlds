@@ -998,3 +998,136 @@ test('shows generic mock syntax and lets the player replace a final rejection', 
   await turn(page, 'подожди 1 затем подожди 2')
   expect((await world(page)).gameTick).toBe(3)
 })
+
+async function captureAi(page: Page, file: string) {
+  if (process.env.IW_REVIEW_SCREENSHOTS !== '1') return
+  const directory = join('.local', 'review', 'issue-5')
+  await mkdir(directory, { recursive: true })
+  await page.screenshot({
+    path: join(directory, file),
+    animations: 'disabled',
+    fullPage: true,
+  })
+}
+
+async function mockAiSettings(page: Page) {
+  await page.route('**/api/narrative/settings', (route) =>
+    route.fulfill({
+      json: {
+        mode: 'openai',
+        interpret: { model: 'gpt-6-luna', effort: 'low' },
+        narrate: { model: 'gpt-6.1-terra', effort: 'low' },
+      },
+    }),
+  )
+}
+
+test('displays safe AI stages, restores pending progress, and shows local spending in settings', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const usage = {
+    confirmedNano: '481250',
+    reservedNano: '850000',
+    unknownNano: '400000',
+    unknownCount: 1,
+    limitNano: '1000000000',
+    blocked: 'concurrency',
+  }
+  await mockAiSettings(page)
+  await page.route('**/api/**/usage', (route) => route.fulfill({ json: usage }))
+  await page.route('**/api/usage', (route) => route.fulfill({ json: usage }))
+
+  await page.goto('/#/new')
+  await page.getByRole('radio', { name: 'Южный створ', exact: true }).check()
+  await page.getByRole('button', { name: 'Создать кампанию' }).click()
+  await expect(page.locator('.adventure')).toHaveAttribute(
+    'data-world-version',
+    '0',
+  )
+  await expect(page.getByText('Команды тестового режима')).toHaveCount(0)
+
+  let posts = 0
+  let finished = false
+  let streamConnections = 0
+  let committed: unknown
+  await page.route('**/api/campaigns/*/turns', async (route) => {
+    posts++
+    const upstream = await route.fetch()
+    expect(upstream.ok()).toBe(true)
+    committed = await upstream.json()
+    await route.fulfill({ status: 202, json: { status: 'pending' } })
+  })
+  await page.route('**/api/campaigns/*/turns/*', (route) =>
+    route.fulfill({ json: finished ? committed : { status: 'pending' } }),
+  )
+  await page.route('**/api/campaigns/*/turns/*/events', (route) => {
+    streamConnections++
+    return route.fulfill({
+      headers: { 'Content-Type': 'text/event-stream' },
+      body: [
+        'id: 2:4\nevent: progress\ndata: {"attempt":2,"sequence":4,"stage":"narrating"}\n\n',
+        'id: 1:8\nevent: progress\ndata: {"attempt":1,"sequence":8,"stage":"simulating"}\n\n',
+      ].join(''),
+    })
+  })
+
+  await page.getByRole('textbox', { name: 'Ваше действие' }).fill('подожди 5')
+  await page.getByRole('button', { name: 'Совершить ход' }).click()
+  await expect(page.getByRole('status')).toContainText('Создаём повествование')
+  await expect(
+    page.getByRole('button', { name: 'Совершить ход' }),
+  ).toBeDisabled()
+  await captureAi(page, '01-ai-progress.png')
+  await page.reload()
+  await expect(page.getByRole('status')).toContainText('Создаём повествование')
+  await expect.poll(() => streamConnections).toBeGreaterThanOrEqual(2)
+  expect(posts).toBe(1)
+  finished = true
+  await expect(
+    page.getByRole('textbox', { name: 'Ваше действие' }),
+  ).toHaveValue('')
+  await expect(page.locator('.adventure')).toHaveAttribute(
+    'data-world-version',
+    '1',
+  )
+
+  await page.getByRole('button', { name: 'Настройки' }).click()
+  const diagnostics = page.getByRole('region', {
+    name: 'Диагностика рассказчика',
+  })
+  await expect(diagnostics).toContainText('gpt-6-luna')
+  await expect(diagnostics).toContainText('gpt-6.1-terra')
+  await expect(diagnostics).toContainText('$1.00')
+  await expect(diagnostics).toContainText('Слот платного запроса занят')
+  await captureAi(page, '02-ai-budget.png')
+})
+
+test('keeps the original draft editable after OpenAI admission rejects the budget', async ({
+  page,
+}) => {
+  await mockAiSettings(page)
+  await page.goto('/#/new')
+  await page.getByRole('radio', { name: 'Южный створ', exact: true }).check()
+  await page.getByRole('button', { name: 'Создать кампанию' }).click()
+  await expect(page.locator('.adventure')).toHaveAttribute(
+    'data-world-version',
+    '0',
+  )
+  await page.route('**/api/campaigns/*/turns', (route) =>
+    route.fulfill({
+      status: 409,
+      json: { code: 'budget_exceeded', retryable: true },
+    }),
+  )
+  const draft = page.getByRole('textbox', { name: 'Ваше действие' })
+  await draft.fill('подожди 5')
+  const submit = page.getByRole('button', { name: 'Совершить ход' })
+  await submit.click()
+  await expect(page.getByRole('alert')).toContainText(
+    'заблокирован локальным бюджетом',
+  )
+  await expect(draft).toHaveValue('подожди 5')
+  await expect(submit).toBeEnabled()
+  await captureAi(page, '03-ai-budget-rejected.png')
+})

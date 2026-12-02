@@ -1,5 +1,6 @@
 import {
   type CampaignError,
+  type TurnProgress,
   campaignErrorSchema,
   campaignIdParamsSchema,
   campaignListQuerySchema,
@@ -11,6 +12,8 @@ import {
   turnStatusSchema,
 } from '@infinite-worlds/contracts'
 import { type FastifyInstance } from 'fastify'
+import { type OpenAiConfig } from '../ai/config.ts'
+import { type AiTransportOptions } from '../ai/responses.ts'
 import { ZodError } from 'zod'
 import { GameError } from '../game/game-error.ts'
 import { type NarrativeProvider } from '../game/narrative.ts'
@@ -24,6 +27,8 @@ export type CampaignRoutesOptions = {
   clock?: () => number
   deadlineMs?: number
   leaseMs?: number
+  openAi?: OpenAiConfig
+  aiTransport?: AiTransportOptions
 }
 
 const origins = new Set(
@@ -79,8 +84,22 @@ export function registerCampaignRoutes(
   const getStorage = () =>
     (storage ??= openCampaignStorage(options.databasePath, options.clock))
   const service = createTurnService(getStorage, options)
+  const connections = new Set<() => void>()
+  const openAi = options.openAi
 
+  if (openAi)
+    app.addHook('onReady', async () => {
+      const finance = getStorage().finance
+      finance.recover()
+      try {
+        finance.configure(openAi.budget)
+      } catch (error) {
+        if (!(error instanceof GameError && error.code === 'budget_exceeded'))
+          throw error
+      }
+    })
   app.addHook('preClose', async () => {
+    for (const close of connections) close()
     await service.stop()
   })
   app.addHook('onClose', async () => {
@@ -101,6 +120,37 @@ export function registerCampaignRoutes(
       ) {
         return reply.code(403).send(safeError('forbidden_origin'))
       }
+    })
+
+    api.get('/api/narrative/settings', async () =>
+      openAi
+        ? {
+            mode: 'openai',
+            interpret: {
+              model: openAi.profiles.interpret.model,
+              effort: openAi.profiles.interpret.effort,
+            },
+            narrate: {
+              model: openAi.profiles.narrate.model,
+              effort: openAi.profiles.narrate.effort,
+            },
+          }
+        : { mode: 'mock' },
+    )
+
+    function usage(campaignId?: string) {
+      const result = getStorage().finance.usage(campaignId, openAi?.budget)
+      if (openAi && !service.hasVerifiedCounts && !result.blocked)
+        result.blocked = 'input_unverified'
+      return result
+    }
+
+    api.get('/api/usage', async () => usage())
+    api.get('/api/campaigns/:campaignId/usage', async (request, reply) => {
+      const { campaignId } = campaignIdParamsSchema.parse(request.params)
+      if (!getStorage().loadPublicCampaign(campaignId))
+        return reply.code(404).send(safeError('campaign_missing'))
+      return usage(campaignId)
     })
 
     api.post('/api/campaigns', async (request, reply) => {
@@ -154,6 +204,108 @@ export function registerCampaignRoutes(
       }
       return result
     })
+
+    api.get(
+      '/api/campaigns/:campaignId/turns/:idempotencyKey/events',
+      (request, reply) => {
+        const { campaignId, idempotencyKey } = turnStatusParamsSchema.parse(
+          request.params,
+        )
+        const store = getStorage()
+        const initial = store.loadTurnProgress(campaignId, idempotencyKey)
+        if (initial === undefined)
+          return reply.code(404).send(safeError('turn_missing'))
+        if (connections.size >= 16)
+          return reply.code(429).send(safeError('provider_busy', true))
+        reply.hijack()
+        const response = reply.raw
+        response.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-store, no-transform',
+          'X-Accel-Buffering': 'no',
+        })
+        response.flushHeaders()
+
+        let last: TurnProgress | undefined
+        const resources: {
+          unsubscribe?: () => void
+          interval?: ReturnType<typeof setInterval>
+          lifetime?: ReturnType<typeof setTimeout>
+          heartbeat?: ReturnType<typeof setInterval>
+        } = {}
+        function close() {
+          connections.delete(close)
+          resources.unsubscribe?.()
+          clearInterval(resources.interval)
+          clearInterval(resources.heartbeat)
+          clearTimeout(resources.lifetime)
+          response.end()
+        }
+        function write(chunk: string) {
+          if (
+            response.destroyed ||
+            response.writableEnded ||
+            response.writableLength > 4096
+          ) {
+            close()
+            return
+          }
+          response.write(chunk)
+        }
+        function emit(event: TurnProgress) {
+          if (
+            last &&
+            (event.attempt < last.attempt ||
+              (event.attempt === last.attempt &&
+                event.sequence <= last.sequence))
+          )
+            return
+          last = event
+          write(
+            `id: ${event.attempt}:${event.sequence}\nevent: progress\ndata: ${JSON.stringify(event)}\n\n`,
+          )
+        }
+        function snapshot() {
+          try {
+            const value = store.loadTurnProgress(campaignId, idempotencyKey)
+            if (!value) return close()
+            const { attempt, pending } = value
+            if (!pending) {
+              emit({
+                attempt,
+                sequence: (last?.attempt === attempt ? last.sequence : 0) + 1,
+                stage: 'finished',
+              })
+              close()
+            } else if (last?.attempt !== attempt) {
+              emit({ attempt, sequence: 0, stage: 'processing' })
+            }
+          } catch {
+            close()
+          }
+        }
+
+        connections.add(close)
+        response.once('close', close)
+        response.once('error', close)
+        resources.unsubscribe = service.progress(
+          campaignId,
+          idempotencyKey,
+          (event) => {
+            if (event.stage === 'finished') snapshot()
+            else emit(event)
+          },
+        )
+        resources.interval = setInterval(snapshot, 500)
+        resources.heartbeat = setInterval(
+          () => write(': heartbeat\n\n'),
+          10_000,
+        )
+        resources.lifetime = setTimeout(close, 75_000)
+        snapshot()
+        return reply
+      },
+    )
 
     api.get(
       '/api/campaigns/:campaignId/turns/:idempotencyKey',

@@ -1,14 +1,9 @@
-export type GameErrorCode =
-  | 'action_rejected'
-  | 'unsupported_campaign'
-  | 'turn_limit'
-  | 'invalid_provider_response'
-  | 'temporary'
+import { type TurnFailureCode } from '@infinite-worlds/contracts'
 
 export class GameError extends Error {
-  readonly code: GameErrorCode
+  readonly code: TurnFailureCode
 
-  constructor(code: GameErrorCode) {
+  constructor(code: TurnFailureCode) {
     super(code)
     this.name = 'GameError'
     this.code = code
