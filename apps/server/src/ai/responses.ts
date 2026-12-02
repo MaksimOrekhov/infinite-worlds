@@ -30,7 +30,11 @@ export type InputVerifier = (
   request: ResponsesRequest,
   signal: AbortSignal,
 ) => Promise<number | undefined>
-export type AiTransportOptions = { fetch?: Fetch; verify?: InputVerifier }
+export type AiTransportOptions = {
+  fetch?: Fetch
+  verify?: InputVerifier
+  requireKnownCharges?: boolean
+}
 
 export function readVerifiedCounts(path: string | undefined) {
   if (!path) return undefined
@@ -200,6 +204,7 @@ export function createOpenAiProvider(
       digest,
       inputUpper,
       config.budget,
+      options.requireKnownCharges,
     )
     const call = new AbortController()
     const upstreamSignal = AbortSignal.any([call.signal, signal])

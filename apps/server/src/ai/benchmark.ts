@@ -3,8 +3,12 @@ import { randomUUID } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import { stableId } from '../game/model.ts'
 import { southernRange } from '../game/fixtures.ts'
-import { loadAiConfig, type ModelProfile } from './config.ts'
-import { createOpenAiProvider, readVerifiedCounts } from './responses.ts'
+import { loadAiConfig, type ModelProfile, type OpenAiConfig } from './config.ts'
+import {
+  createOpenAiProvider,
+  readVerifiedCounts,
+  type AiTransportOptions,
+} from './responses.ts'
 import { maximumCost, tariffVersion } from './pricing.ts'
 import { requestDigest, responsesRequest, tokenCountRequest } from './wire.ts'
 import { openCampaignStorage } from '../storage/campaign-storage.ts'
@@ -72,10 +76,35 @@ async function run(requested: string | undefined, maximum: string | undefined) {
       'Benchmark requires OpenAI mode and approved input attestations',
     )
   const budget = BigInt(requested)
-  if (budget > config.budget.application)
+  await runBenchmark(config, budget, {
+    path: resolveDatabasePath('.local/data/openai-benchmark.sqlite'),
+    write: (entry) => console.log(JSON.stringify(entry)),
+  })
+}
+
+class BenchmarkLedgerError extends Error {
+  readonly reason: string
+
+  constructor(reason: string) {
+    super('Benchmark stopped by financial checks: ' + reason)
+    this.reason = reason
+  }
+}
+
+export async function runBenchmark(
+  config: OpenAiConfig,
+  budget: bigint,
+  options: {
+    path: string
+    write: (entry: Record<string, unknown>) => void
+    transport?: AiTransportOptions
+  },
+) {
+  if (budget <= 0n || budget > config.budget.application)
     throw new Error('Benchmark budget exceeds configured application limit')
-  config.budget = { ...config.budget, application: budget }
-  const counts = readVerifiedCounts(config.verifiedCountsFile)!
+  const policy = { ...config.budget, application: budget }
+  const counts = readVerifiedCounts(config.verifiedCountsFile)
+  if (!counts) throw new Error('Benchmark requires input attestations')
   let estimated = 0n
   for (const sample of samples) {
     const settings = profile(sample)
@@ -88,34 +117,46 @@ async function run(requested: string | undefined, maximum: string | undefined) {
         'Benchmark input attestation missing or over limit: ' + digest,
       )
     const cost = maximumCost(settings.model, input, settings.output)
-    if (cost > config.budget.request || cost > config.budget.turn)
+    if (cost > policy.request || cost > policy.turn)
       throw new Error(
         'Benchmark request exceeds configured request or turn limit',
       )
     estimated += cost
   }
-  if (estimated > budget || estimated > config.budget.campaign)
+  if (estimated > policy.application || estimated > policy.campaign)
     throw new Error('Benchmark exceeds its explicit token-cost limits')
 
-  const path = resolveDatabasePath('.local/data/openai-benchmark.sqlite')
+  const { path, write, transport } = options
   await migrateDatabase(path)
   const storage = openCampaignStorage(path)
   const reader = openMigratedDatabase(path)
   const id = stableId('benchmark', 'ledger')
+  function requireReadyLedger() {
+    const usage = storage.finance.usage(undefined, policy)
+    if (usage.unknownCount > 0 || BigInt(usage.unknownNano) !== 0n)
+      throw new BenchmarkLedgerError('unknown_charge')
+    if (usage.blocked) throw new BenchmarkLedgerError(usage.blocked)
+    // Amounts alone cannot detect an inconsistent zero-valued active record.
+    const active = reader
+      .prepare(
+        "SELECT 1 FROM usage_records WHERE billing_state IN ('reserved', 'dispatching') LIMIT 1",
+      )
+      .get()
+    if (active || BigInt(usage.reservedNano) !== 0n)
+      throw new BenchmarkLedgerError('active_reservation')
+    return usage
+  }
   try {
     storage.finance.recover()
-    storage.finance.configure(config.budget)
-    const spent = storage.finance.usage(undefined, config.budget)
+    requireReadyLedger()
+    storage.finance.configure(policy)
+    const spent = requireReadyLedger()
     if (
-      BigInt(spent.confirmedNano) +
-        BigInt(spent.reservedNano) +
-        BigInt(spent.unknownNano) +
-        estimated >
-      budget
+      BigInt(spent.confirmedNano) + estimated > policy.application ||
+      BigInt(storage.finance.usage(id).confirmedNano) + estimated >
+        policy.campaign
     )
-      throw new Error(
-        'Previous runs have already used part of the benchmark budget',
-      )
+      throw new BenchmarkLedgerError('insufficient_series_budget')
     if (!storage.loadPublicCampaign(id)) {
       storage.createCampaign({
         ...structuredClone(southernRange.seed),
@@ -124,13 +165,11 @@ async function run(requested: string | undefined, maximum: string | undefined) {
       })
     }
 
-    console.log(
-      JSON.stringify({
-        kind: 'benchmark',
-        ...benchmarkManifest(false),
-        estimatedNanoUsd: estimated.toString(),
-      }),
-    )
+    write({
+      kind: 'benchmark',
+      ...benchmarkManifest(false),
+      estimatedNanoUsd: estimated.toString(),
+    })
     const narrationTotals = {
       scenes: 0,
       invalidScenes: 0,
@@ -141,8 +180,12 @@ async function run(requested: string | undefined, maximum: string | undefined) {
       required: 0,
     }
     for (const sample of samples) {
+      requireReadyLedger()
       const profiles = { ...config.profiles, [sample.phase]: profile(sample) }
-      const provider = createOpenAiProvider({ ...config, profiles })
+      const provider = createOpenAiProvider(
+        { ...config, profiles, budget: policy },
+        { ...transport, requireKnownCharges: true },
+      )
       const key = randomUUID()
       const request = {
         idempotencyKey: key,
@@ -162,7 +205,7 @@ async function run(requested: string | undefined, maximum: string | undefined) {
             attempt,
             profiles,
             [sample.phase],
-            config.budget,
+            policy,
           )
         },
       )
@@ -181,12 +224,13 @@ async function run(requested: string | undefined, maximum: string | undefined) {
           stop.abort()
         }
       }, config.renewMs)
+      let failure: unknown
+      let settled = false
       try {
         let proposal: Awaited<ReturnType<typeof provider.interpret>> | undefined
         let rawOutput: { type: 'text' | 'refusal'; text: string }[] | undefined
         let evaluation:
           ReturnType<Sample['evaluate']> | { valid: false; error: string }
-        let failure: unknown
         try {
           if (sample.phase === 'interpret') {
             proposal = await provider.interpret(
@@ -231,54 +275,77 @@ async function run(requested: string | undefined, maximum: string | undefined) {
           .prepare(
             `
           SELECT input_tokens, cached_input_tokens, cache_write_30m, cache_write_12h, output_tokens,
-            reasoning_tokens, first_output_ms, first_text_ms, latency_ms, actual_nano, billing_state
+            reasoning_tokens, first_output_ms, first_text_ms, latency_ms, actual_nano, billing_state,
+            actual_model, service_tier
           FROM usage_records WHERE campaign_id = ? AND operation_id = ?
         `,
           )
-          .get(id, funded.reservations[0].operationId)
-        console.log(
-          JSON.stringify({
-            kind: 'sample',
-            id: sample.id,
-            model: sample.model,
-            phase: sample.phase,
-            expected: sample.expected,
-            proposal,
-            rawOutput,
-            evaluation,
-            metrics,
-          }),
-        )
-        if (
-          failure &&
-          !(
-            failure instanceof GameError &&
-            [
-              'invalid_provider_response',
-              'provider_refused',
-              'provider_incomplete',
-            ].includes(failure.code)
-          )
-        )
-          throw failure
+          .get(id, funded.reservations[0].operationId) as
+          | {
+              billing_state: string
+              actual_nano: number | null
+              actual_model: string | null
+              service_tier: string | null
+            }
+          | undefined
+        settled =
+          metrics?.billing_state === 'settled' &&
+          metrics.actual_nano !== null &&
+          metrics.actual_model === sample.model &&
+          metrics.service_tier === 'default'
+        write({
+          kind: 'sample',
+          id: sample.id,
+          model: sample.model,
+          phase: sample.phase,
+          expected: sample.expected,
+          proposal,
+          rawOutput,
+          evaluation,
+          metrics,
+        })
       } finally {
         clearInterval(heartbeat)
         storage.finance.releaseUnused(funded)
         storage.failTurn(turn.attempt, 'rejected')
       }
+      requireReadyLedger()
+      if (!settled) throw new BenchmarkLedgerError('unsettled_sample')
+      if (
+        failure &&
+        !(
+          failure instanceof GameError &&
+          [
+            'invalid_provider_response',
+            'provider_refused',
+            'provider_incomplete',
+          ].includes(failure.code)
+        )
+      )
+        throw failure
     }
-    console.log(
-      JSON.stringify({
-        kind: 'totals',
-        narration: {
-          ...narrationTotals,
-          fallbackRate: narrationTotals.required
-            ? narrationTotals.fallback / narrationTotals.required
-            : 0,
-        },
-        ...storage.finance.usage(undefined, config.budget),
-      }),
-    )
+    write({
+      kind: 'totals',
+      narration: {
+        ...narrationTotals,
+        fallbackRate: narrationTotals.required
+          ? narrationTotals.fallback / narrationTotals.required
+          : 0,
+      },
+      ...storage.finance.usage(undefined, policy),
+    })
+  } catch (error) {
+    write({
+      kind: 'aborted',
+      reason:
+        error instanceof BenchmarkLedgerError
+          ? error.reason
+          : error instanceof GameError
+            ? error.code
+            : 'benchmark_failure',
+      ...storage.finance.usage(undefined, policy),
+    })
+    throw error
   } finally {
     reader.close()
     storage.close()

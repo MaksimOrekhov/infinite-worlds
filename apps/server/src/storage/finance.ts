@@ -454,6 +454,7 @@ export function createFinance(db: Database, clock: () => number) {
       digest: string,
       input: number,
       policy: BudgetPolicy,
+      requireKnownCharges = false,
     ) {
       return db
         .transaction(() => {
@@ -484,7 +485,13 @@ export function createFinance(db: Database, clock: () => number) {
           if (amount > row.reserved_nano || amount > policy.request)
             throw new GameError('budget_exceeded')
           verifyBudget(policy, turn.attempt, amount - row.reserved_nano)
-          if (totals().slots >= BigInt(policy.concurrency))
+          const exposure = totals()
+          if (
+            requireKnownCharges &&
+            (exposure.unknown_count > 0n || exposure.uncertain !== 0n)
+          )
+            throw new GameError('budget_exceeded')
+          if (exposure.slots >= BigInt(policy.concurrency))
             throw new GameError('provider_busy')
           db.prepare(
             `
