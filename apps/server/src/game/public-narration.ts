@@ -10,10 +10,17 @@ import {
 } from './narrative.ts'
 import { type Outcome } from './resolve-turn.ts'
 
+export function publicKnowledge(world: GameWorld) {
+  return world.playerKnowledge
+    .slice(-8)
+    .map(({ disclosedText }) => disclosedText.slice(0, 320))
+}
+
 export function publicNarrativeContext(
   world: GameWorld,
   language: string,
   scene?: PublicScene,
+  qualityFirst = false,
 ): PublicContext {
   return {
     language,
@@ -24,8 +31,13 @@ export function publicNarrativeContext(
       )?.name ?? null,
     recent:
       scene?.blocks
-        .flatMap((block) => ('text' in block ? [block.text.slice(0, 130)] : []))
-        .slice(-2) ?? [],
+        .flatMap((block) =>
+          'text' in block
+            ? [block.text.slice(0, qualityFirst ? 320 : 130)]
+            : [],
+        )
+        .slice(qualityFirst ? -6 : -2) ?? [],
+    ...(qualityFirst && { publicKnowledge: publicKnowledge(world) }),
   }
 }
 
@@ -35,6 +47,7 @@ export function preparePublicNarration(
   context: PublicContext,
   facts: readonly { id: string; statement: string }[],
   generated?: { definition: CampaignDefinition; playerAction?: string },
+  qualityFirst = false,
 ) {
   const plan = narrationInput(outcomes)
   const locationId = world.campaign.playerLocationId
@@ -87,7 +100,9 @@ export function preparePublicNarration(
       },
     ]
   })
-  const playerAction = generated?.playerAction?.slice(0, 900).trim()
+  const playerAction = generated?.playerAction
+    ?.slice(0, qualityFirst ? 1800 : 900)
+    .trim()
   const ending = plan.outcomes.filter(
     ({ kind }) => kind === 'epilogue' || kind === 'closingImage',
   )

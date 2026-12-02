@@ -5,10 +5,15 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { buildApp } from '../src/app.ts'
 import { benchmarkManifest } from '../src/ai/benchmark.ts'
+import { loadAiConfig } from '../src/ai/config.ts'
 import { priceUsage, usageSchema } from '../src/ai/pricing.ts'
-import { createCountVerifier } from '../src/ai/responses.ts'
+import {
+  createCountVerifier,
+  createOpenAiProvider,
+} from '../src/ai/responses.ts'
 import { responsesRequest, tokenCountRequest } from '../src/ai/wire.ts'
 import OpenAI from 'openai'
+import { openCampaignStorage } from '../src/storage/campaign-storage.ts'
 import {
   migrateDatabase,
   openMigratedDatabase,
@@ -17,6 +22,7 @@ import {
   creativeNarrationBlocks,
   narrationInput,
 } from '../src/game/narrative.ts'
+import { qualityEnvironment } from './creation-transport.ts'
 
 let directory: string
 let databasePath: string
@@ -616,6 +622,117 @@ it('funds the full free turn and accepts attestation drift for both interpreter 
     blocked: null,
     reservedNano: '0',
   })
+})
+
+it('preserves longer Quality First narration in the public scene and funds both phases', async () => {
+  const prose = 'В тишине гудит вентиляция. '.repeat(45).trim()
+  const calls: unknown[] = []
+  const fixture = await setup(async (_url, init) => {
+    const body = JSON.parse(String(init?.body))
+    calls.push({
+      model: body.model,
+      output: body.max_output_tokens,
+      phase: body.text.format.name,
+    })
+    if (body.text.format.name === 'iw_intent_v1') return generation(body)
+    const input = JSON.parse(body.input[1].content)
+    const value = JSON.stringify({
+      lines: [{ outcomeId: input.outcomes[0].id, text: prose }],
+    })
+    return response(body.model, value.padEnd(35_000))
+  }, qualityEnvironment)
+  expect((await fixture.submit()).statusCode).toBe(202)
+  await expect.poll(fixture.status).not.toMatchObject({ status: 'pending' })
+  expect(await fixture.status()).toMatchObject({
+    status: 'committed',
+    scene: {
+      blocks: expect.arrayContaining([
+        expect.objectContaining({ text: prose }),
+      ]),
+    },
+  })
+  expect(calls).toEqual([
+    { model: 'gpt-6.1-terra', output: 3072, phase: 'iw_intent_v1' },
+    { model: 'gpt-6.2-sol', output: 6144, phase: 'iw_narration_v1' },
+  ])
+  const db = openMigratedDatabase(databasePath)
+  try {
+    expect(
+      db
+        .prepare(
+          'SELECT input_upper, reserved_nano, billing_state FROM usage_records ORDER BY rowid',
+        )
+        .all(),
+    ).toEqual([
+      { input_upper: 12288, reserved_nano: 30720000, billing_state: 'settled' },
+      { input_upper: 12288, reserved_nano: 92160000, billing_state: 'settled' },
+    ])
+  } finally {
+    db.close()
+  }
+})
+
+it('attests the identical serialized narration above the Pilot transport ceiling', async () => {
+  const { campaign } = await setup(undefined, qualityEnvironment)
+  const config = loadAiConfig(qualityEnvironment)
+  if (config.mode !== 'openai') throw new Error('Expected offline settings')
+  const storage = openCampaignStorage(databasePath, Date.now, true)
+  try {
+    const key = randomUUID()
+    const choiceId = campaign.scene.choices[0].id
+    const request = {
+      idempotencyKey: key,
+      expectedWorldVersion: 0,
+      action: { type: 'choose' as const, choiceId },
+    }
+    let work:
+      | Parameters<ReturnType<typeof createOpenAiProvider>['narrate']>[1]
+      | undefined
+    storage.reserveTurn(campaign.id, request, config.leaseMs, (attempt) => {
+      storage.finance.configure(config.budget)
+      work = storage.finance.reserve(
+        attempt,
+        config.profiles,
+        ['narrate'],
+        config.budget,
+      )
+    })
+    if (!work) throw new Error('Expected offline turn reserve')
+    const bodies: ReturnType<typeof responsesRequest>[] = []
+    const provider = createOpenAiProvider(config, {
+      fetch: async (url, init) => {
+        const raw = String(init?.body)
+        const body = JSON.parse(raw)
+        bodies.push(body)
+        expect(Buffer.byteLength(raw)).toBeGreaterThan(24_000)
+        if (String(url).endsWith('/input_tokens'))
+          return Response.json({
+            object: 'response.input_tokens',
+            input_tokens: 11000,
+          })
+        return response(body.model, { lines: [] })
+      },
+    })
+    await expect(
+      provider.narrate(
+        {
+          context: {
+            language: 'ru',
+            location: null,
+            recent: ['слово '.repeat(2500)],
+          },
+          outcomes: [],
+        },
+        work,
+        storage.finance,
+        new AbortController().signal,
+      ),
+    ).resolves.toEqual({ lines: [] })
+    expect(bodies).toHaveLength(2)
+    expect(bodies[0]).toEqual(tokenCountRequest(bodies[1]))
+  } finally {
+    storage.close()
+  }
 })
 
 it('settles an over-reserve streamed interpretation and stops before narration', async () => {

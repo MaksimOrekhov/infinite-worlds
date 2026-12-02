@@ -23,6 +23,7 @@ export type OpenAiConfig = {
   mode: 'openai'
   key: string
   profiles: Record<AiPhase, ModelProfile>
+  qualityFirst: boolean
   budget: BudgetPolicy
   deadlineMs: number
   callMs: number
@@ -58,8 +59,41 @@ export const campaignProfiles = {
   opening: { model: 'gpt-6.2-sol', effort: 'low', input: 4096, output: 2048 },
   direct: { model: 'gpt-6.2-sol', effort: 'low', input: 4096, output: 1536 },
 } as const satisfies Record<CampaignPhase, ModelProfile>
+export const qualityProfiles = {
+  generate: { ...campaignProfiles.generate, input: 16384, output: 24576 },
+  opening: { ...campaignProfiles.opening, input: 8192, output: 4096 },
+  interpret: {
+    model: 'gpt-6.1-terra',
+    effort: 'low',
+    input: 12288,
+    output: 3072,
+  },
+  narrate: { model: 'gpt-6.2-sol', effort: 'low', input: 12288, output: 6144 },
+  direct: { ...campaignProfiles.direct, input: 12288, output: 4096 },
+} as const satisfies Record<OperationPhase, ModelProfile>
+
+export const qualityTiming = {
+  connectMs: 8_000,
+  creationMs: 690_000,
+  autoPollMs: 540_000,
+  recoverMs: 570_000,
+  turnMs: 130_000,
+  directorMs: 80_000,
+  streaming: {
+    opening: { callMs: 75_000, idleMs: 30_000 },
+    interpret: { callMs: 40_000, idleMs: 25_000 },
+    narrate: { callMs: 65_000, idleMs: 30_000 },
+    direct: { callMs: 60_000, idleMs: 25_000 },
+  },
+} as const
+
+export function creationProfiles(qualityFirst: boolean) {
+  return qualityFirst ? qualityProfiles : campaignProfiles
+}
+
 const openAi = z.object({
   OPENAI_API_KEY: z.string().trim().min(1),
+  IW_OPENAI_PROFILE: z.enum(['pilot', 'quality-first']).default('pilot'),
   IW_OPENAI_TARIFF: z.literal(tariffVersion),
   IW_OPENAI_INTERPRET_MODEL: model.default('gpt-6-luna'),
   IW_OPENAI_NARRATE_MODEL: model.default('gpt-6.1-terra'),
@@ -117,28 +151,31 @@ export function loadAiConfig(env: NodeJS.ProcessEnv): AiConfig {
     throw new Error(
       'OpenAI token count requires explicit verified pricing terms',
     )
-  const profiles: OpenAiConfig['profiles'] = {
-    interpret: {
-      model:
-        options.IW_OPENAI_CREATION_NANOUSD &&
-        env.IW_OPENAI_INTERPRET_MODEL === undefined
-          ? 'gpt-6.1-terra'
-          : options.IW_OPENAI_INTERPRET_MODEL,
-      effort: options.IW_OPENAI_INTERPRET_EFFORT,
-      input: options.IW_OPENAI_INPUT_TOKENS,
-      output: options.IW_OPENAI_INTERPRET_OUTPUT,
-    },
-    narrate: {
-      model:
-        options.IW_OPENAI_CREATION_NANOUSD &&
-        env.IW_OPENAI_NARRATE_MODEL === undefined
-          ? 'gpt-6.2-sol'
-          : options.IW_OPENAI_NARRATE_MODEL,
-      effort: options.IW_OPENAI_NARRATE_EFFORT,
-      input: options.IW_OPENAI_INPUT_TOKENS,
-      output: options.IW_OPENAI_NARRATE_OUTPUT,
-    },
-  }
+  const qualityFirst = options.IW_OPENAI_PROFILE === 'quality-first'
+  const profiles: OpenAiConfig['profiles'] = qualityFirst
+    ? { interpret: qualityProfiles.interpret, narrate: qualityProfiles.narrate }
+    : {
+        interpret: {
+          model:
+            options.IW_OPENAI_CREATION_NANOUSD &&
+            env.IW_OPENAI_INTERPRET_MODEL === undefined
+              ? 'gpt-6.1-terra'
+              : options.IW_OPENAI_INTERPRET_MODEL,
+          effort: options.IW_OPENAI_INTERPRET_EFFORT,
+          input: options.IW_OPENAI_INPUT_TOKENS,
+          output: options.IW_OPENAI_INTERPRET_OUTPUT,
+        },
+        narrate: {
+          model:
+            options.IW_OPENAI_CREATION_NANOUSD &&
+            env.IW_OPENAI_NARRATE_MODEL === undefined
+              ? 'gpt-6.2-sol'
+              : options.IW_OPENAI_NARRATE_MODEL,
+          effort: options.IW_OPENAI_NARRATE_EFFORT,
+          input: options.IW_OPENAI_INPUT_TOKENS,
+          output: options.IW_OPENAI_NARRATE_OUTPUT,
+        },
+      }
   for (const profile of Object.values(profiles)) {
     const allowed: readonly string[] = tariffs[profile.model].efforts
     if (!allowed.includes(profile.effort))
@@ -160,16 +197,21 @@ export function loadAiConfig(env: NodeJS.ProcessEnv): AiConfig {
       : undefined
   if ([generate, opening, direct, creation, director].some(Boolean) && !work)
     throw new Error('All campaign work budgets must be explicit')
+  if (qualityFirst && (!work || !options.IW_OPENAI_TOKEN_COUNT_POLICY))
+    throw new Error(
+      'Quality First requires campaign work budgets and verified-free input counting',
+    )
   return {
     mode: 'openai',
     key: options.OPENAI_API_KEY,
     profiles,
+    qualityFirst,
     budget: {
       request: options.IW_OPENAI_REQUEST_NANOUSD,
       turn: options.IW_OPENAI_TURN_NANOUSD,
       campaign: options.IW_OPENAI_CAMPAIGN_NANOUSD,
       application: options.IW_OPENAI_APPLICATION_NANOUSD,
-      maxAttempts: options.IW_OPENAI_MAX_ATTEMPTS,
+      maxAttempts: qualityFirst ? 1 : options.IW_OPENAI_MAX_ATTEMPTS,
       concurrency: options.IW_OPENAI_CONCURRENCY,
       ...(work && { work }),
     },

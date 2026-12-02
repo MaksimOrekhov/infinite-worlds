@@ -1,4 +1,9 @@
-import { campaignProfiles, type OpenAiConfig } from '../ai/config.ts'
+import { publicKnowledge } from './public-narration.ts'
+import {
+  creationProfiles,
+  qualityTiming,
+  type OpenAiConfig,
+} from '../ai/config.ts'
 import {
   createOpenAiProvider,
   type AiTransportOptions,
@@ -55,7 +60,7 @@ export function createNarrativeDirector(
         (attempt) => {
           funded = storage.finance.reserve(
             attempt,
-            campaignProfiles,
+            creationProfiles(config.qualityFirst),
             ['direct'],
             config.budget,
           )
@@ -68,11 +73,14 @@ export function createNarrativeDirector(
     if (!job || !funded) return
     const { attempt } = job
     const abort = new AbortController()
-    const endsAt = clock() + config.deadlineMs
+    const deadlineMs = config.qualityFirst
+      ? qualityTiming.directorMs
+      : config.deadlineMs
+    const endsAt = clock() + deadlineMs
     const signal = AbortSignal.any([
       shutdown.signal,
       abort.signal,
-      AbortSignal.timeout(config.deadlineMs),
+      AbortSignal.timeout(deadlineMs),
     ])
     const heartbeat = setInterval(() => {
       try {
@@ -90,15 +98,20 @@ export function createNarrativeDirector(
       const recent = scene.success
         ? scene.data.blocks
             .flatMap((block) =>
-              'text' in block ? [block.text.slice(0, 180)] : [],
+              'text' in block
+                ? [block.text.slice(0, config.qualityFirst ? 320 : 180)]
+                : [],
             )
-            .slice(-4)
+            .slice(config.qualityFirst ? -6 : -4)
         : []
       const draft = await ai.direct(
         {
           conflict: definition.conflict,
           cause: job.cause,
           publicRecent: recent,
+          ...(config.qualityFirst && {
+            publicKnowledge: publicKnowledge(world),
+          }),
           opportunities: events ? [] : opportunities,
           ...(events && { events }),
         },

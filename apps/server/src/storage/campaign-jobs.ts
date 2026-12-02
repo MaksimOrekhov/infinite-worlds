@@ -62,7 +62,7 @@ export function createCampaignJobs(
       candidate_expires_at: number | null
     }
   >(`
-    SELECT g.state, g.remote_status, g.deadline_at, g.recover_until, g.auto_polls, g.manual_polls,
+    SELECT g.state, g.remote_status, COALESCE(g.auto_deadline_at, g.deadline_at) AS deadline_at, g.recover_until, g.auto_polls, g.manual_polls,
       g.candidate_json IS NOT NULL AS candidate_available,
       COALESCE(g.candidate_expires_at, u.completed_at + 86400000) AS candidate_expires_at
     FROM background_generations g JOIN usage_records u

@@ -21,7 +21,9 @@ import {
   type createFinance,
 } from '../storage/finance.ts'
 import {
-  campaignProfiles,
+  creationProfiles,
+  qualityTiming,
+  maximumCandidateBytes,
   pilotCandidateBytes,
   type OperationPhase,
   type ModelProfile,
@@ -178,10 +180,27 @@ function captureModelOutput(
   )
 }
 
+const qualityRequestBytes = 98_304
+const qualityResponseBytes = 65_536
+const qualityGeneratorRequestBytes = 131_072
+
+function exceedsOutputLimit(
+  text: string,
+  phase: OperationPhase,
+  qualityFirst: boolean,
+  candidateBytes = pilotCandidateBytes,
+) {
+  if (phase === 'generate') return Buffer.byteLength(text) > candidateBytes
+  return qualityFirst
+    ? Buffer.byteLength(text) > qualityResponseBytes
+    : text.length > 32_000
+}
+
 function readFinalJson(
   response: OpenAI.Responses.Response,
   phase: OperationPhase,
   candidateBytes = pilotCandidateBytes,
+  qualityFirst = false,
 ) {
   const contents = modelContents(response)
   if (
@@ -209,11 +228,7 @@ function readFinalJson(
     )
   )
     throw new ResponseFailure({ reason: 'response_shape' })
-  if (
-    phase === 'generate'
-      ? Buffer.byteLength(content.text) > candidateBytes
-      : content.text.length > 32_000
-  )
+  if (exceedsOutputLimit(content.text, phase, qualityFirst, candidateBytes))
     throw new ResponseFailure({ reason: 'response_shape' })
   let value: unknown
   try {
@@ -251,8 +266,20 @@ function parseResponseValue(value: unknown, phase: OperationPhase) {
   return parsed.data
 }
 
-function readFinal(response: OpenAI.Responses.Response, phase: OperationPhase) {
-  return parseResponseValue(readFinalJson(response, phase).value, phase)
+function readFinal(
+  response: OpenAI.Responses.Response,
+  phase: OperationPhase,
+  qualityFirst: boolean,
+) {
+  return parseResponseValue(
+    readFinalJson(
+      response,
+      phase,
+      qualityFirst ? maximumCandidateBytes : pilotCandidateBytes,
+      qualityFirst,
+    ).value,
+    phase,
+  )
 }
 
 export function parseCampaignCandidate(value: unknown) {
@@ -308,6 +335,7 @@ export function createOpenAiProvider(
     finance: ReturnType<typeof createFinance>,
     signal: AbortSignal,
     creationPhase?: 'generate' | 'opening',
+    connectMs = config.connectMs,
   ) {
     let verified = counts?.[digest]
     if (verified === undefined && verify) {
@@ -323,7 +351,7 @@ export function createOpenAiProvider(
       const countTimeout = new AbortController()
       const timer = setTimeout(
         () => countTimeout.abort('connect_timeout'),
-        config.connectMs,
+        connectMs,
       )
       const countSignal = AbortSignal.any([signal, countTimeout.signal])
       let metadata: { httpStatus: number; requestId?: string } | undefined
@@ -390,6 +418,7 @@ export function createOpenAiProvider(
     finance: ReturnType<typeof createFinance>,
     signal: AbortSignal,
     capture?: CaptureOutput,
+    qualityFirst = config.qualityFirst,
   ): Promise<unknown> {
     const creationPhase =
       'jobId' in turn.attempt &&
@@ -397,27 +426,40 @@ export function createOpenAiProvider(
       (phase === 'generate' || phase === 'opening')
         ? phase
         : undefined
-    const profile =
-      phase === 'interpret' || phase === 'narrate'
-        ? config.profiles[phase]
-        : campaignProfiles[phase]
+    const profile = turn.reservations.find(
+      (part) => part.phase === phase,
+    )?.profile
+    if (!profile) throw new GameError('storage_unavailable')
+    const timing =
+      qualityFirst && phase !== 'generate'
+        ? qualityTiming.streaming[phase]
+        : undefined
     const callMs =
-      phase === 'generate'
+      timing?.callMs ??
+      (phase === 'generate'
         ? 300_000
         : phase === 'opening'
           ? 35_000
-          : config.callMs
+          : config.callMs)
     const idleMs =
-      phase === 'generate'
+      timing?.idleMs ??
+      (phase === 'generate'
         ? 90_000
         : phase === 'opening'
           ? 20_000
-          : config.idleMs
+          : config.idleMs)
+    const connectMs = qualityFirst ? qualityTiming.connectMs : config.connectMs
     const body = responsesRequest(phase, profile, input)
     const digest = requestDigest(body)
     if (
       Buffer.byteLength(JSON.stringify(body)) >
-      (phase === 'generate' ? 65_536 : 24_000)
+      (qualityFirst
+        ? phase === 'generate'
+          ? qualityGeneratorRequestBytes
+          : qualityRequestBytes
+        : phase === 'generate'
+          ? 65_536
+          : 24_000)
     )
       throw new GameError('input_limit')
     if ('turnId' in turn.attempt && config.budget.work) {
@@ -433,6 +475,7 @@ export function createOpenAiProvider(
       finance,
       signal,
       creationPhase,
+      connectMs,
     )
     const funded = finance.dispatch(
       turn,
@@ -446,10 +489,7 @@ export function createOpenAiProvider(
     const call = new AbortController()
     const upstreamSignal = AbortSignal.any([call.signal, signal])
     const started = performance.now()
-    const connect = setTimeout(
-      () => call.abort('connect_timeout'),
-      config.connectMs,
-    )
+    const connect = setTimeout(() => call.abort('connect_timeout'), connectMs)
     const deadline = setTimeout(() => call.abort('phase_deadline'), callMs)
     let idle: ReturnType<typeof setTimeout> | undefined
     const resetIdle = () => {
@@ -527,9 +567,12 @@ export function createOpenAiProvider(
         ) {
           buffer += event.delta
           if (
-            phase === 'generate'
-              ? Buffer.byteLength(buffer) > 65_536
-              : buffer.length > 32_000
+            exceedsOutputLimit(
+              buffer,
+              phase,
+              qualityFirst,
+              qualityFirst ? maximumCandidateBytes : pilotCandidateBytes,
+            )
           )
             throw new ResponseFailure({ reason: 'response_shape' })
           const field =
@@ -594,7 +637,7 @@ export function createOpenAiProvider(
         options.requireKnownCharges ||
         (response.status !== 'completed' && !report.usage)
       )
-        answer = readFinal(response, phase)
+        answer = readFinal(response, phase, qualityFirst)
       if (
         problem &&
         !(options.requireKnownCharges && problem.reason === 'reserve_exceeded')
@@ -641,20 +684,26 @@ export function createOpenAiProvider(
       work: FundedWork<JobAttempt>,
       finance: ReturnType<typeof createFinance>,
       signal: AbortSignal,
+      qualityFirst = config.qualityFirst,
     ) {
-      const body = backgroundRequest(campaignProfiles.generate, input)
-      if (Buffer.byteLength(JSON.stringify(body)) > 65_536)
+      const profile = creationProfiles(qualityFirst).generate
+      const body = backgroundRequest(profile, input)
+      if (
+        Buffer.byteLength(JSON.stringify(body)) >
+        (qualityFirst ? qualityGeneratorRequestBytes : 65_536)
+      )
         throw new GameError('input_limit')
       const digest = requestDigest(body)
       const verifiedInputCount = await verifyInput(
         body,
         digest,
         'generate',
-        campaignProfiles.generate,
+        profile,
         work,
         finance,
         signal,
         'generate',
+        qualityFirst ? qualityTiming.connectMs : config.connectMs,
       )
       return { body, digest, verifiedInputCount }
     },
@@ -662,18 +711,22 @@ export function createOpenAiProvider(
       body: ReturnType<typeof backgroundRequest>,
       id: string,
       signal: AbortSignal,
+      qualityFirst = config.qualityFirst,
     ) {
+      const connectMs = qualityFirst
+        ? qualityTiming.connectMs
+        : config.connectMs
       const timeout = new AbortController()
       const timer = setTimeout(
         () => timeout.abort('connect_timeout'),
-        config.connectMs,
+        connectMs,
       )
       const upstream = AbortSignal.any([signal, timeout.signal])
       try {
         return await client.responses
           .create(body, {
             signal: upstream,
-            timeout: config.connectMs,
+            timeout: connectMs,
             maxRetries: 0,
             headers: { 'X-Client-Request-Id': id },
           })
@@ -741,9 +794,18 @@ export function createOpenAiProvider(
       work: FundedWork<JobAttempt>,
       ledger: ReturnType<typeof createFinance>,
       signal: AbortSignal,
+      qualityFirst = config.qualityFirst,
     ) {
       return narrationWire.parse(
-        await send('opening', input, work, ledger, signal),
+        await send(
+          'opening',
+          input,
+          work,
+          ledger,
+          signal,
+          undefined,
+          qualityFirst,
+        ),
       )
     },
     async direct(

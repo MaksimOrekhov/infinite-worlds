@@ -5,7 +5,8 @@ import {
 } from '@infinite-worlds/contracts'
 import {
   type BudgetPolicy,
-  campaignProfiles,
+  creationProfiles,
+  qualityTiming,
   pilotCandidateBytes,
   maximumCandidateBytes,
 } from '../ai/config.ts'
@@ -55,6 +56,8 @@ type Row = {
   request_id: string | null
   remote_status: string | null
   deadline_at: number
+  auto_deadline_at: number | null
+  quality_first: 0 | 1
   recover_until: number
   next_poll_at: number
   auto_polls: number
@@ -122,7 +125,7 @@ export function createBackgroundGenerations(
             {
               phase: 'opening',
               operationId: row.opening_id,
-              profile: campaignProfiles.opening,
+              profile: creationProfiles(row.quality_first === 1).opening,
             },
           ]
         : [],
@@ -189,19 +192,19 @@ export function createBackgroundGenerations(
       verifiedInputCount: number,
       policy: BudgetPolicy,
       deadline: number,
-      candidateBytes = pilotCandidateBytes,
+      qualityFirst = false,
     ) {
       return db
         .transaction(() => {
           const { jobId, campaignId } = work.attempt
           const now = clock()
           if (deadline <= now) throw new StorageError('attempt_inactive')
-          if (
-            !Number.isSafeInteger(candidateBytes) ||
-            candidateBytes < 1 ||
-            candidateBytes > maximumCandidateBytes
-          )
-            throw new StorageError('conflict')
+          const candidateBytes = qualityFirst
+            ? maximumCandidateBytes
+            : pilotCandidateBytes
+          const autoDeadline = qualityFirst
+            ? Math.min(deadline, now + qualityTiming.autoPollMs)
+            : deadline
           const { operationId } = finance.dispatch(
             work,
             'generate',
@@ -213,21 +216,36 @@ export function createBackgroundGenerations(
           db.prepare(
             `
           INSERT INTO background_generations
-          (job_id, campaign_id, operation_id, state, deadline_at, recover_until, next_poll_at, candidate_limit_bytes)
-          VALUES (?, ?, ?, 'sending', ?, ?, ?, ?)
+          (job_id, campaign_id, operation_id, state, deadline_at, recover_until, next_poll_at, candidate_limit_bytes, quality_first, auto_deadline_at)
+          VALUES (?, ?, ?, 'sending', ?, ?, ?, ?, ?, ?)
         `,
           ).run(
             jobId,
             campaignId,
             operationId,
             deadline,
-            now + backgroundLimits.recover,
+            now +
+              (qualityFirst
+                ? qualityTiming.recoverMs
+                : backgroundLimits.recover),
             now + 2000,
             candidateBytes,
+            qualityFirst ? 1 : 0,
+            autoDeadline,
           )
           return { id: jobId, fence: 1 }
         })
         .immediate()
+    },
+
+    openingUsesQualityFirst(id: string) {
+      return (
+        db
+          .prepare<[string], { quality_first: number }>(
+            'SELECT quality_first FROM background_generations WHERE job_id = ?',
+          )
+          .get(id)?.quality_first === 1
+      )
     },
 
     claim(id: string, manual: boolean) {
@@ -257,7 +275,7 @@ export function createBackgroundGenerations(
                 ? row.manual_polls >= backgroundLimits.manual ||
                   Math.max(row.next_poll_at, finance.retryAfter()) > now
                 : row.state !== 'polling' ||
-                  row.deadline_at <= now ||
+                  (row.auto_deadline_at ?? row.deadline_at) <= now ||
                   row.auto_polls >= backgroundLimits.automatic))
           )
             return
@@ -281,7 +299,7 @@ export function createBackgroundGenerations(
         JOIN usage_records u ON u.campaign_id = g.campaign_id AND u.operation_id = g.operation_id
         WHERE COALESCE(j.lease_until, 0) <= ? AND j.status <> 'ready' AND j.attempt_no = u.attempt_no
           AND (g.state = 'staged' OR (g.state = 'polling' AND g.response_id IS NOT NULL
-            AND g.deadline_at > ? AND g.recover_until > ? AND g.auto_polls < 50))
+            AND COALESCE(g.auto_deadline_at, g.deadline_at) > ? AND g.recover_until > ? AND g.auto_polls < 50))
       `,
         )
         .all(now, now, now)
@@ -368,7 +386,9 @@ export function createBackgroundGenerations(
       return db
         .transaction(() => {
           const row = owned(token)
-          const cutoff = manual ? row.recover_until : row.deadline_at
+          const cutoff = manual
+            ? row.recover_until
+            : (row.auto_deadline_at ?? row.deadline_at)
           const now = clock()
           const used = manual ? row.manual_polls : row.auto_polls
           if (

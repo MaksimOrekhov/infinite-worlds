@@ -8,13 +8,17 @@ import {
   visualPassportSchema,
   visualVariants,
 } from '@infinite-worlds/contracts'
-import { campaignProfiles, loadAiConfig } from '../src/ai/config.ts'
+import {
+  campaignProfiles,
+  loadAiConfig,
+  qualityProfiles,
+} from '../src/ai/config.ts'
 import {
   backgroundRequest,
   requestDigest,
   tokenCountRequest,
 } from '../src/ai/wire.ts'
-import { usageSchema } from '../src/ai/pricing.ts'
+import { maximumCost, usageSchema } from '../src/ai/pricing.ts'
 import { normalizeCampaignCandidate } from '../src/game/campaign-definition.ts'
 import { openCampaignStorage } from '../src/storage/campaign-storage.ts'
 import {
@@ -26,6 +30,8 @@ import {
   backgroundResponse,
   creatorEnvironment,
   offlineCampaignTransport,
+  type OfflineBody,
+  qualityEnvironment,
   ResponseSse,
   sampleBrief,
 } from './creation-transport.ts'
@@ -103,10 +109,11 @@ afterEach(async () => {
 
 function fixture(
   options: {
+    environment?: NodeJS.ProcessEnv
     count?: (phase: string) => Response | undefined
     start?: () => Response | Promise<Response>
     retrieve?: (n: number) => Response | Promise<Response>
-    opening?: () => Response | Promise<Response>
+    opening?: (body: OfflineBody) => Response | Promise<Response>
   } = {},
 ) {
   const sent: { method: string; url: string; body: unknown }[] = []
@@ -119,7 +126,7 @@ function fixture(
           options.start?.() ??
           backgroundResponse(body.model, responseId, undefined, 'queued', null)
         )
-      if (phase === 'iw_opening_v1') return options.opening?.()
+      if (phase === 'iw_opening_v1') return options.opening?.(body)
     },
   })
   const fetch: typeof globalThis.fetch = async (url, init) => {
@@ -139,7 +146,13 @@ function fixture(
     }
     return foreground.fetch(url, init)
   }
-  app = buildApp(creatorEnvironment, { databasePath, aiTransport: { fetch } })
+  app = buildApp(
+    { ...creatorEnvironment, ...options.environment },
+    {
+      databasePath,
+      aiTransport: { fetch },
+    },
+  )
   return {
     sent,
     counts: () =>
@@ -288,6 +301,119 @@ it('recovers an existing response after a transport loss and a restart without a
       delta: 11,
     }),
   })
+})
+
+it('fully funds all five phases of the fixed Quality First profile', () => {
+  const config = loadAiConfig(qualityEnvironment)
+  expect(config).toMatchObject({
+    mode: 'openai',
+    qualityFirst: true,
+    budget: {
+      request: 92160000n,
+      turn: 122880000n,
+      work: {
+        generate: 286720000n,
+        opening: 61440000n,
+        creation: 348160000n,
+        direct: 71680000n,
+        director: 143360000n,
+      },
+      concurrency: 1,
+      maxAttempts: 1,
+    },
+  })
+  expect(qualityProfiles).toEqual({
+    generate: { model, effort: 'medium', input: 16384, output: 24576 },
+    opening: { model, effort: 'low', input: 8192, output: 4096 },
+    interpret: {
+      model: 'gpt-6.1-terra',
+      effort: 'low',
+      input: 12288,
+      output: 3072,
+    },
+    narrate: { model, effort: 'low', input: 12288, output: 6144 },
+    direct: { model, effort: 'low', input: 12288, output: 4096 },
+  })
+  expect(
+    Object.values(qualityProfiles).map(({ model, input, output }) =>
+      maximumCost(model, input, output),
+    ),
+  ).toEqual([286720000n, 61440000n, 30720000n, 92160000n, 71680000n])
+})
+
+it('recovers a long Quality First generation and a 192 KiB candidate with Pilot selected at restart', async () => {
+  const first = fixture({
+    environment: qualityEnvironment,
+    retrieve: () =>
+      backgroundResponse(model, responseId, undefined, 'in_progress', null),
+  })
+  const key = randomUUID()
+  await submit(key)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(first.sent[1].body).toMatchObject({ max_output_tokens: 24576 })
+  expect(
+    query(`
+      SELECT g.quality_first, g.candidate_limit_bytes,
+        g.deadline_at - j.created_at AS creation_ms,
+        g.auto_deadline_at - u.sent_at AS polling_ms,
+        g.recover_until - u.sent_at AS recovery_ms,
+        u.input_upper, u.reserved_nano
+      FROM background_generations g JOIN campaign_jobs j ON j.id = g.job_id
+      JOIN usage_records u ON u.operation_id = g.operation_id
+    `),
+  ).toEqual({
+    quality_first: 1,
+    candidate_limit_bytes: 196608,
+    creation_ms: 690000,
+    polling_ms: 540000,
+    recovery_ms: 570000,
+    input_upper: 16384,
+    reserved_nano: 286720000,
+  })
+  await vi.advanceTimersByTimeAsync(450_000)
+  expect(await status(key)).toEqual({ status: 'pending', stage: 'in_progress' })
+  await app!.close()
+  const second = fixture({
+    environment: { ...qualityEnvironment, IW_OPENAI_PROFILE: 'pilot' },
+    retrieve: async () => {
+      const upstream = await backgroundResponse(
+        model,
+        responseId,
+        workshop,
+      ).json()
+      const content = upstream.output[0].content[0]
+      content.text += ' '.repeat(196608 - Buffer.byteLength(content.text))
+      return Response.json(upstream)
+    },
+    opening: (body) => {
+      expect(body).toMatchObject({ model, max_output_tokens: 4096 })
+      expect(
+        query(
+          "SELECT input_upper, reserved_nano FROM usage_records WHERE operation = 'opening'",
+        ),
+      ).toEqual({ input_upper: 8192, reserved_nano: 61440000 })
+      const input = JSON.parse(body.input[1].content)
+      expect(input.context).toMatchObject({
+        publicKnowledge: [workshop.facts[0].disclosure],
+        publicLocationDescription: workshop.locations[0].publicDescription,
+      })
+      expect(body.input[1].content).not.toContain(workshop.facts[1].disclosure)
+      expect(body.input[1].content).not.toContain(workshop.facts[1].statement)
+      return ResponseSse(model, { lines: [] })
+    },
+  })
+  await app!.ready()
+  await vi.advanceTimersByTimeAsync(16_000)
+  expect(await status(key)).toMatchObject({ status: 'ready' })
+  expect(first.posts()).toBe(1)
+  expect(second.posts()).toBe(1)
+  expect(second.counts()).toBe(1)
+  expect(second.gets()).toBe(1)
+  expect(
+    query(
+      "SELECT count(*) AS n FROM usage_records WHERE operation = 'generate' AND billing_state = 'settled'",
+    ),
+  ).toEqual({ n: 1 })
 })
 
 it('preserves unknown exposure when the process loses the ID before committing it', async () => {
@@ -1858,9 +1984,12 @@ it('resumes a staged legacy candidate after migration without changing its usage
     .all()
   try {
     dbBefore.exec(`
+      ALTER TABLE background_generations DROP COLUMN quality_first;
+      ALTER TABLE background_generations DROP COLUMN auto_deadline_at;
       ALTER TABLE background_generations DROP COLUMN candidate_expires_at;
       ALTER TABLE background_generations DROP COLUMN candidate_limit_bytes;
-      DELETE FROM __drizzle_migrations WHERE created_at = (SELECT MAX(created_at) FROM __drizzle_migrations);
+      DELETE FROM __drizzle_migrations WHERE created_at IN
+        (SELECT created_at FROM __drizzle_migrations ORDER BY created_at DESC LIMIT 2);
     `)
   } finally {
     dbBefore.close()

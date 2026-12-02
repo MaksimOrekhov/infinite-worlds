@@ -19,6 +19,20 @@ export const creatorEnvironment = {
   IW_OPENAI_TOKEN_COUNT_TERMS:
     'Offline transport fixture for input token count',
 }
+export const qualityEnvironment = {
+  ...creatorEnvironment,
+  IW_OPENAI_PROFILE: 'quality-first',
+  IW_OPENAI_REQUEST_NANOUSD: '92160000',
+  IW_OPENAI_TURN_NANOUSD: '122880000',
+  IW_OPENAI_GENERATOR_REQUEST_NANOUSD: '286720000',
+  IW_OPENAI_OPENING_REQUEST_NANOUSD: '61440000',
+  IW_OPENAI_DIRECTOR_REQUEST_NANOUSD: '71680000',
+  IW_OPENAI_CREATION_NANOUSD: '348160000',
+  IW_OPENAI_DIRECTOR_NANOUSD: '143360000',
+  IW_OPENAI_CAMPAIGN_NANOUSD: '5000000000',
+  IW_OPENAI_APPLICATION_NANOUSD: '5231209500',
+  IW_OPENAI_MAX_ATTEMPTS: '1',
+}
 export const sampleBrief: CampaignBrief = {
   setting: 'Ремонтная мастерская',
   genre: 'Драма',
@@ -30,9 +44,10 @@ export const sampleBrief: CampaignBrief = {
   language: 'ru',
   wishes: '',
 }
-type OfflineBody = {
+export type OfflineBody = {
   background?: boolean
   model: string
+  max_output_tokens?: number
   input: [{ role: string }, { content: string }]
   text: { format: { name: string } }
 }

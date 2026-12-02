@@ -6,7 +6,11 @@ import {
   type CampaignCreationStatus,
   type TurnFailureCode,
 } from '@infinite-worlds/contracts'
-import { campaignProfiles, type OpenAiConfig } from '../ai/config.ts'
+import {
+  creationProfiles,
+  qualityTiming,
+  type OpenAiConfig,
+} from '../ai/config.ts'
 import {
   CreationFailure,
   type ResponseProblem,
@@ -91,6 +95,7 @@ export function createCampaignCreationService(
     signal: AbortSignal,
     checkDeadline: () => void,
     complete: () => void,
+    qualityFirst: boolean,
   ) {
     const active = provider!
     const storage = getStorage()
@@ -102,6 +107,19 @@ export function createCampaignCreationService(
     }
     const world = initialWorld(seed, true)
     const intro = [definition.role, definition.premise].join(' ')
+    const context = publicNarrativeContext(
+      world,
+      language,
+      undefined,
+      qualityFirst,
+    )
+    const description =
+      qualityFirst &&
+      seed.locations.find(
+        ({ id, knownToPlayer }) =>
+          knownToPlayer && id === seed.playerLocationId,
+      )?.description
+    if (description) context.publicLocationDescription = description
     const narration = preparePublicNarration(
       world,
       [
@@ -112,9 +130,10 @@ export function createCampaignCreationService(
           detail: intro,
         },
       ],
-      publicNarrativeContext(world, language),
+      context,
       seed.facts,
       { definition },
+      qualityFirst,
     )
     checkDeadline()
     const draft = await active.opening(
@@ -122,6 +141,7 @@ export function createCampaignCreationService(
       work,
       storage.finance,
       signal,
+      qualityFirst,
     )
     checkDeadline()
     const { choices, choicePlans } = sceneChoices(world, scenario)
@@ -290,6 +310,7 @@ export function createCampaignCreationService(
           initial.body,
           row.operation_id,
           signal,
+          row.quality_first === 1,
         )
         const id = providerResponseId(result.data.id)
         if (!id)
@@ -360,11 +381,12 @@ export function createCampaignCreationService(
           }
           background.checkpoint(token, definition, normalizedPassport)
           phase = 'opening'
+          const qualityFirst = row.quality_first === 1
+          const openingMs = qualityFirst
+            ? qualityTiming.connectMs + qualityTiming.streaming.opening.callMs
+            : config!.connectMs + 35_000
           const remaining = row.deadline_at - clock()
-          if (
-            !remote.work.reservations.length ||
-            remaining < config!.connectMs + 35_000
-          ) {
+          if (!remote.work.reservations.length || remaining < openingMs) {
             background.close(token, 'interrupted', {
               phase,
               step: 'response',
@@ -390,11 +412,14 @@ export function createCampaignCreationService(
             signal,
             checkDeadline,
             () => background.close(token),
+            qualityFirst,
           )
           return
         }
         const now = clock()
-        const cutoff = manual ? row.recover_until : row.deadline_at
+        const cutoff = manual
+          ? row.recover_until
+          : (row.auto_deadline_at ?? row.deadline_at)
         if (
           now >= cutoff ||
           (!manual && row.auto_polls >= backgroundLimits.automatic) ||
@@ -539,17 +564,22 @@ export function createCampaignCreationService(
       const { brief } = request
       const storage = getStorage()
       let funded: FundedWork<JobAttempt> | undefined
+      let qualityFirst = config?.qualityFirst ?? false
       const reserved = storage.jobs.startCreation(
         request,
         creationLeaseMs,
         (attempt, resumed) => {
           if (!provider || !config) throw new GameError('provider_auth')
           if (!config.budget.work) throw new GameError('budget_exceeded')
-          if (backgroundEnabled && !resumed)
+          if (resumed)
+            qualityFirst = storage.background.openingUsesQualityFirst(
+              attempt.jobId,
+            )
+          else if (backgroundEnabled)
             storage.background.assertCandidateCapacity()
           funded = storage.finance.reserve(
             attempt,
-            campaignProfiles,
+            creationProfiles(qualityFirst),
             resumed ? ['opening'] : ['generate', 'opening'],
             config.budget,
           )
@@ -561,12 +591,12 @@ export function createCampaignCreationService(
       const work = funded
       const active = provider
       const abort = new AbortController()
-      const endsAt = clock() + creationDeadlineMs
+      const deadlineMs = qualityFirst
+        ? qualityTiming.creationMs
+        : creationDeadlineMs
+      const endsAt = clock() + deadlineMs
       const signal = AbortSignal.any([shutdown.signal, abort.signal])
-      const deadline = setTimeout(
-        () => abort.abort('job_deadline'),
-        creationDeadlineMs,
-      )
+      const deadline = setTimeout(() => abort.abort('job_deadline'), deadlineMs)
       const checkDeadline = () => {
         if (clock() >= endsAt) abort.abort('job_deadline')
         signal.throwIfAborted()
@@ -589,6 +619,7 @@ export function createCampaignCreationService(
               work,
               storage.finance,
               signal,
+              qualityFirst,
             )
             checkDeadline()
             const token = storage.background.begin(
@@ -597,6 +628,7 @@ export function createCampaignCreationService(
               input.verifiedInputCount,
               config!.budget,
               endsAt,
+              qualityFirst,
             )
             clearTimeout(deadline)
             clearInterval(heartbeat)
@@ -648,6 +680,7 @@ export function createCampaignCreationService(
             signal,
             checkDeadline,
             () => storage.jobs.completeCreation(attempt),
+            qualityFirst,
           )
         } catch (error) {
           const reason = creationAbortReason(signal)

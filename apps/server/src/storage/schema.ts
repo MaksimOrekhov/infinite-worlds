@@ -540,6 +540,10 @@ export const backgroundGenerations = sqliteTable(
     candidateLimitBytes: integer('candidate_limit_bytes')
       .notNull()
       .default(65_536),
+    qualityFirst: integer('quality_first', { mode: 'boolean' })
+      .notNull()
+      .default(false),
+    autoDeadlineAt: integer('auto_deadline_at'),
   },
   (t) => [
     foreignKey({
