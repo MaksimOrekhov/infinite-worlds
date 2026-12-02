@@ -4,7 +4,10 @@ import {
   type TurnFailureCode,
 } from '@infinite-worlds/contracts'
 import { type BudgetPolicy, campaignProfiles } from '../ai/config.ts'
-import { type CreationDiagnostic } from '../ai/creation-diagnostics.ts'
+import {
+  type CreationDiagnostic,
+  type ProviderRestriction,
+} from '../ai/creation-diagnostics.ts'
 import {
   campaignDefinitionSchema,
   type CampaignDefinition,
@@ -162,7 +165,7 @@ export function createBackgroundGenerations(
               row.recover_until <= now ||
               (manual
                 ? row.manual_polls >= backgroundLimits.manual ||
-                  row.next_poll_at > now
+                  Math.max(row.next_poll_at, finance.retryAfter()) > now
                 : row.state !== 'polling' ||
                   row.deadline_at <= now ||
                   row.auto_polls >= backgroundLimits.automatic))
@@ -274,7 +277,7 @@ export function createBackgroundGenerations(
             row.state !== 'polling' ||
             !row.response_id ||
             cutoff <= now ||
-            row.next_poll_at > now ||
+            Math.max(row.next_poll_at, finance.retryAfter()) > now ||
             used >=
               (manual ? backgroundLimits.manual : backgroundLimits.automatic)
           )
@@ -320,11 +323,13 @@ export function createBackgroundGenerations(
           token.id,
         )
         if (!candidate) {
-          jobs.fail(
-            attempt(row),
-            report.block === 'provider_auth' ? 'provider_auth' : 'temporary',
-            diagnostic,
-          )
+          const code =
+            report.outcome === 'provider_busy'
+              ? 'provider_busy'
+              : report.block === 'provider_auth'
+                ? 'provider_auth'
+                : 'temporary'
+          jobs.fail(attempt(row), code, diagnostic)
           finance.releaseUnused(opening(row))
         }
       }).immediate()
@@ -334,21 +339,28 @@ export function createBackgroundGenerations(
       token: BackgroundOwner,
       paused: boolean,
       diagnostic?: CreationDiagnostic,
+      restriction?: ProviderRestriction,
     ) {
       db.transaction(() => {
         const row = owned(token)
         if (paused) {
-          if (diagnostic?.httpStatus === 401 || diagnostic?.httpStatus === 403)
+          if (restriction?.retryAfter !== undefined)
+            finance.setCooldown(restriction.retryAfter)
+          if (restriction?.block)
             finance.blockDispatch(
               row.campaign_id,
               row.operation_id,
-              'provider_auth',
-              'background retrieve authorization',
+              restriction.block,
+              'background retrieve authorization or quota',
             )
           db.prepare(
             "UPDATE background_generations SET state = 'paused' WHERE job_id = ? AND state = 'polling'",
           ).run(token.id)
-          jobs.fail(attempt(row), 'interrupted', diagnostic)
+          jobs.fail(
+            attempt(row),
+            restriction?.code ?? 'interrupted',
+            diagnostic,
+          )
           if (row.state !== 'staged') finance.releaseUnused(opening(row))
         } else {
           db.prepare(

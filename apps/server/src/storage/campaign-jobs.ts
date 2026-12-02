@@ -18,7 +18,7 @@ import {
   futureEventProposal,
   type FutureEventProposal,
 } from '../game/future-events.ts'
-import { type JobAttempt } from './finance.ts'
+import { type createFinance, type JobAttempt } from './finance.ts'
 import { StorageError } from './errors.ts'
 
 type CreationJob = {
@@ -41,7 +41,9 @@ type DirectorAdvice = {
 export function createCampaignJobs(
   db: Database,
   clock: () => number,
-  hasBlockingUnknown: () => boolean,
+  creationBillingStatus: ReturnType<
+    typeof createFinance
+  >['creationBillingStatus'],
 ) {
   const creation = db.prepare<[string], CreationJob>(
     "SELECT * FROM campaign_jobs WHERE id = ? AND kind = 'creation'",
@@ -65,6 +67,7 @@ export function createCampaignJobs(
   `)
 
   function publicStatus(job: CreationJob): CampaignCreationStatus {
+    const code = turnFailureCodeSchema.catch('interrupted').parse(job.error)
     if (job.status === 'ready')
       return { status: 'ready', campaignId: job.campaign_id }
     const remote = background.get(job.id, job.attempt_no)
@@ -94,7 +97,7 @@ export function createCampaignJobs(
       if (remote.recover_until > now && remote.manual_polls < 8)
         return {
           status: 'failed',
-          error: { code: 'interrupted', retryable: false },
+          error: { code, retryable: false },
           recovery: 'recover_background',
         }
     }
@@ -103,19 +106,13 @@ export function createCampaignJobs(
         status: 'pending',
         stage: job.checkpoint_json ? 'opening' : 'generating',
       }
-    const code = turnFailureCodeSchema.catch('interrupted').parse(job.error)
     const phase = job.checkpoint_json ? 'opening' : 'generate'
     const sent = db
       .prepare(
         'SELECT 1 FROM usage_records WHERE job_id = ? AND operation = ? AND sent_at IS NOT NULL',
       )
       .get(job.id, phase)
-    const uncertain =
-      db
-        .prepare(
-          "SELECT 1 FROM usage_records WHERE job_id = ? AND billing_state IN ('unknown', 'unpriced', 'dispatching')",
-        )
-        .get(job.id) || hasBlockingUnknown()
+    const billing = creationBillingStatus(job.id)
     const latest = db
       .prepare<
         [string, number],
@@ -136,18 +133,24 @@ export function createCampaignJobs(
           ? { phase, step: 'response', reason: 'lease_lost' }
           : undefined),
     ).data
-    const retryable = turnFailurePolicy[code].retryable && !sent && !uncertain
+    const retryable =
+      turnFailurePolicy[code].retryable &&
+      !sent &&
+      !billing.blocking &&
+      !billing.accepted
     return {
       status: 'failed',
       error: { code, retryable },
       ...(diagnostic && { diagnostic }),
-      recovery: uncertain
+      recovery: billing.blocking
         ? 'reconcile'
-        : !retryable
-          ? 'unavailable'
-          : job.checkpoint_json
-            ? 'resume_opening'
-            : 'resubmit',
+        : billing.accepted
+          ? 'edit_reserved'
+          : !retryable
+            ? 'unavailable'
+            : job.checkpoint_json
+              ? 'resume_opening'
+              : 'resubmit',
     }
   }
 
@@ -284,8 +287,10 @@ export function createCampaignJobs(
     },
 
     creationStatus(id: string) {
-      const job = creation.get(id)
-      return job && publicStatus(job)
+      return db.transaction(() => {
+        const job = creation.get(id)
+        return job && publicStatus(job)
+      })()
     },
 
     startCreation(

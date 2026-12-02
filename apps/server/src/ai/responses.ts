@@ -9,6 +9,7 @@ import {
   describeCreationProviderFailure,
   providerRequestId,
   providerResponseId,
+  type ProviderRestriction,
 } from './creation-diagnostics.ts'
 import {
   type FundedWork,
@@ -90,6 +91,38 @@ function retryTime(value: string | null | undefined) {
     ? now + seconds * 1000
     : Date.parse(value)
   return Number.isSafeInteger(time) && time > now ? time : undefined
+}
+
+function providerRestriction(error: unknown): ProviderRestriction | undefined {
+  if (!(error instanceof OpenAI.APIError)) return
+  if (error.status === 401 || error.status === 403)
+    return { code: 'provider_auth', block: 'provider_auth' }
+  if (error.status !== 429) return
+  const retryAfter =
+    retryTime(error.headers?.get('retry-after')) ?? Date.now() + 1000
+  if (
+    error.code === 'insufficient_quota' ||
+    error.code === 'billing_hard_limit_reached'
+  )
+    return { code: 'provider_auth', block: 'provider_auth', retryAfter }
+  return { code: 'provider_busy', retryAfter }
+}
+
+function backgroundFailure(
+  error: unknown,
+  signal: AbortSignal,
+  responseId?: string,
+) {
+  const restriction = providerRestriction(error)
+  return new CreationFailure(
+    restriction?.code ?? 'temporary',
+    describeCreationProviderFailure(
+      { phase: 'generate', step: 'response', responseId },
+      signal,
+      error,
+    ),
+    restriction,
+  )
 }
 
 type ModelOutput = { type: 'text' | 'refusal'; text: string }[]
@@ -464,21 +497,12 @@ export function createOpenAiProvider(
         report.requestId ??= creationPhase
           ? providerRequestId(error.requestID)
           : (error.requestID ?? undefined)
-        if (error.status === 401 || error.status === 403) {
+        const restriction = providerRestriction(error)
+        if (restriction) {
           report.terminal = true
-          report.block = 'provider_auth'
-          failure = new GameError('provider_auth')
-        } else if (error.status === 429) {
-          report.terminal = true
-          report.retryAfter =
-            retryTime(error.headers?.get('retry-after')) ?? Date.now() + 1000
-          if (
-            error.code === 'insufficient_quota' ||
-            error.code === 'billing_hard_limit_reached'
-          ) {
-            report.block = 'provider_auth'
-            failure = new GameError('provider_auth')
-          } else failure = new GameError('provider_busy')
+          report.block = restriction.block
+          report.retryAfter = restriction.retryAfter
+          failure = new GameError(restriction.code)
         }
       }
       failure ??= new GameError('temporary')
@@ -543,37 +567,19 @@ export function createOpenAiProvider(
           })
           .withResponse()
       } catch (error) {
-        const code =
-          error instanceof OpenAI.APIError &&
-          ([401, 403].includes(error.status ?? 0) ||
-            error.code === 'insufficient_quota' ||
-            error.code === 'billing_hard_limit_reached')
-            ? 'provider_auth'
-            : 'temporary'
-        throw new CreationFailure(
-          code,
-          describeCreationProviderFailure(
-            { phase: 'generate', step: 'response' },
-            upstream,
-            error,
-          ),
-        )
+        throw backgroundFailure(error, upstream)
       } finally {
         clearTimeout(timer)
       }
     },
     async backgroundGet(id: string, signal: AbortSignal, timeout: number) {
-      return client.responses
-        .retrieve(
-          id,
-          { stream: false },
-          {
-            signal,
-            timeout,
-            maxRetries: 0,
-          },
-        )
-        .withResponse()
+      try {
+        return await client.responses
+          .retrieve(id, { stream: false }, { signal, timeout, maxRetries: 0 })
+          .withResponse()
+      } catch (error) {
+        throw backgroundFailure(error, signal, id)
+      }
     },
     parseBackground(response: OpenAI.Responses.Response) {
       return campaignDefinitionSchema.parse(readFinal(response, 'generate'))

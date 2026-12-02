@@ -1,5 +1,6 @@
+import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { once } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -28,12 +29,14 @@ async function setup(page: Page, mode = 'run') {
   )
   const lines = createInterface({ input: child.stdout })
   const calls: { phase: string; count: boolean }[] = []
+  const operator = new EventEmitter()
   const address = await new Promise<string>((resolve, reject) => {
     child.once('error', reject)
     child.once('exit', () => reject(new Error('Creation browser host exited')))
     lines.on('line', (line) => {
       const event = JSON.parse(line)
       if (event.address) resolve(event.address)
+      else if (event.operator) operator.emit('reply', event.operator)
       else calls.push(event)
     })
   })
@@ -67,6 +70,18 @@ async function setup(page: Page, mode = 'run') {
     })
   })
   return {
+    address,
+    async billing(
+      command: { inspect: string } | { allow: string; reserve: number },
+    ) {
+      const reply = once(operator, 'reply', {
+        signal: AbortSignal.timeout(5000),
+      })
+      child.stdin.write(JSON.stringify(command) + '\n')
+      const [result] = await reply
+      if (result.error) throw new Error(result.error)
+      return result
+    },
     calls,
     release: () => {
       if (!child.stdin.destroyed) child.stdin.write('resume\n')
@@ -280,6 +295,120 @@ test('shows provider background states and resumes status after reload with one 
     expect(mock.calls.filter(({ phase }) => phase === 'retrieve')).toHaveLength(
       2,
     )
+  } finally {
+    await mock.cleanup()
+  }
+})
+
+test('returns to the same draft after an operator exception and generates only with a new key', async ({
+  page,
+}) => {
+  const mock = await setup(page, 'allow-unknown')
+  const generate = () =>
+    mock.calls.filter(
+      ({ phase, count }) => phase === 'iw_campaign_definition_v1' && !count,
+    )
+  const submit = (idempotencyKey: string, brief: unknown) =>
+    page.request.post(mock.address + '/api/campaign-creations', {
+      data: { idempotencyKey, brief },
+    })
+  const readCharge = async (key: string) =>
+    (await mock.billing({ inspect: key })).charge
+  const creationPost = () =>
+    page.waitForRequest(
+      (request) =>
+        request.method() === 'POST' &&
+        new URL(request.url()).pathname === '/api/campaign-creations',
+    )
+  const create = page.getByRole('button', {
+    name: 'Создать приключение',
+    exact: true,
+  })
+  const edit = page.getByRole('button', { name: 'Изменить анкету' })
+  const wishes = page.getByLabel('Пожелания')
+  const alert = page.getByRole('alert')
+  const draft = 'Помнить обещание, данное в начале'
+  try {
+    await page.goto('/#/new')
+    await wishes.fill(draft)
+    const originalPost = creationPost()
+    await create.click()
+    const originalRequest = (await originalPost).postDataJSON()
+    const original = originalRequest.idempotencyKey as string
+    await expect(alert).toContainText('Начисление нужно сверить')
+    await page.reload()
+    await expect(wishes).toHaveValue(draft)
+    await expect(wishes).toBeDisabled()
+    await expect(edit).toHaveCount(0)
+    await expect(alert).toContainText('Начисление нужно сверить')
+    expect((await submit(randomUUID(), originalRequest.brief)).status()).toBe(
+      409,
+    )
+    expect(generate()).toHaveLength(1)
+
+    const old = await readCharge(original)
+    expect(old).toMatchObject({
+      billing_state: 'unknown',
+      actual_nano: null,
+      slot_held: 1,
+      provider_response_id: null,
+    })
+    expect(old.reserved_nano).toBeGreaterThan(0)
+    expect(
+      await mock.billing({
+        allow: old.operation_id,
+        reserve: old.reserved_nano,
+      }),
+    ).toMatchObject({ accepted: true })
+
+    await page.getByRole('button', { name: 'Проверить статус' }).click()
+    await expect(alert).toContainText(
+      'Полный резерв по этой попытке остаётся в бюджете до сверки',
+    )
+    await expect(
+      page.getByRole('button', { name: 'Повторить подготовку' }),
+    ).toHaveCount(0)
+    const replay = await submit(original, originalRequest.brief)
+    expect(await replay.json()).toMatchObject({
+      recovery: 'edit_reserved',
+      error: { retryable: false },
+    })
+    expect(generate()).toHaveLength(1)
+    expect(await readCharge(original)).toEqual(old)
+
+    await edit.click()
+    await expect(wishes).toBeEnabled()
+    await expect(wishes).toHaveValue(draft)
+    await page.reload()
+    await expect(wishes).toHaveValue(draft)
+    await expect(create).toBeVisible()
+    expect(generate()).toHaveLength(1)
+
+    const newPost = creationPost()
+    await create.click()
+    const replacement = (await newPost).postDataJSON()
+    expect(replacement.idempotencyKey).not.toBe(original)
+    expect(replacement.brief.wishes).toBe(draft)
+    await expect(page.locator('.adventure')).toHaveAttribute(
+      'data-world-version',
+      '0',
+    )
+    expect(generate()).toHaveLength(2)
+    expect(await readCharge(original)).toEqual(old)
+
+    await page.goto('/#/new')
+    await create.click()
+    await expect(alert).toContainText('Начисление нужно сверить')
+    expect((await submit(randomUUID(), originalRequest.brief)).status()).toBe(
+      409,
+    )
+    expect(generate()).toHaveLength(3)
+    const usage = await (
+      await page.request.get(mock.address + '/api/usage')
+    ).json()
+    expect(usage).toMatchObject({ unknownCount: 2, acceptedUnknownCount: 1 })
+    expect(BigInt(usage.unknownNano)).toBeGreaterThan(BigInt(old.reserved_nano))
+    expect(await readCharge(original)).toEqual(old)
   } finally {
     await mock.cleanup()
   }

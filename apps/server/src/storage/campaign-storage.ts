@@ -148,7 +148,7 @@ export function openCampaignStorage(
   const sqlite = storageOperation(() => openMigratedDatabase(path))
   const db = drizzle(sqlite)
   const finance = createFinance(sqlite, clock, gameRecovery)
-  const jobs = createCampaignJobs(sqlite, clock, finance.hasBlockingUnknown)
+  const jobs = createCampaignJobs(sqlite, clock, finance.creationBillingStatus)
 
   return {
     finance,

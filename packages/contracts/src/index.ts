@@ -362,6 +362,7 @@ export const campaignCreationStatusSchema = z.discriminatedUnion('status', [
         'resubmit',
         'recover_background',
         'reconcile',
+        'edit_reserved',
         'unavailable',
       ])
       .optional(),

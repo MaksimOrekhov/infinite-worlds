@@ -34,19 +34,24 @@ function describeCreationFailure(
   result: Extract<CampaignCreationStatus, { status: 'failed' }>,
 ) {
   const { diagnostic, recovery } = result
-  const description = diagnostic
-    ? [
-        diagnostic.phase === 'generate'
-          ? 'Генерация мира.'
-          : 'Стартовая сцена.',
-        diagnostic.step === 'count' ? 'Подсчёт входных токенов.' : '',
-        failureMessages[diagnostic.reason],
-      ]
-        .filter(Boolean)
-        .join(' ')
-    : describeError(new RequestError(result.error))
+  const description =
+    result.error.code === 'provider_busy'
+      ? 'OpenAI ограничил частоту запросов.'
+      : diagnostic
+        ? [
+            diagnostic.phase === 'generate'
+              ? 'Генерация мира.'
+              : 'Стартовая сцена.',
+            diagnostic.step === 'count' ? 'Подсчёт входных токенов.' : '',
+            failureMessages[diagnostic.reason],
+          ]
+            .filter(Boolean)
+            .join(' ')
+        : describeError(new RequestError(result.error))
   const action = {
     recover_background: 'Можно проверить результат уже отправленной генерации.',
+    edit_reserved:
+      'Полный резерв по этой попытке остаётся в бюджете до сверки. Можно вернуться к сохранённой анкете.',
     reconcile: 'Начисление нужно сверить. Повтор пока заблокирован.',
     resume_opening: 'Мир сохранён. Можно продолжить со стартовой сцены.',
     resubmit: 'Генерация не была отправлена. Можно отправить ту же анкету.',
@@ -210,6 +215,7 @@ export function useCampaignCreation(
   }
   function edit() {
     if (busy.value || !canEdit.value) return
+    write(draftKey, brief.value)
     active.value = undefined
     status.value = undefined
     error.value = ''

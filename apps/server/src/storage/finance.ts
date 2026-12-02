@@ -237,8 +237,11 @@ export function createFinance(
     )
     .safeIntegers()
 
-  function admission(exposure = totals()) {
-    const exception = gameRecovery ? activeException.get() : undefined
+  function applicableException() {
+    return gameRecovery ? activeException.get() : undefined
+  }
+
+  function admission(exposure = totals(), exception = applicableException()) {
     return exception
       ? {
           ...exposure,
@@ -247,6 +250,26 @@ export function createFinance(
           slots: exposure.slots - exception.slot_held,
         }
       : exposure
+  }
+
+  const creationBilling = db.prepare<
+    [string | null, string | null, string],
+    { accepted: number; blocking: number }
+  >(`
+    SELECT
+      COALESCE(MAX(k.exempt), 0) AS accepted,
+      COALESCE(MAX(NOT k.exempt), 0) AS blocking
+    FROM (
+      SELECT CASE WHEN campaign_id = ? AND operation_id = ? THEN 1 ELSE 0 END AS exempt
+      FROM usage_records
+      WHERE job_id = ? AND billing_state IN ('unknown', 'unpriced', 'dispatching')
+    ) k
+  `)
+
+  function setCooldown(retryAfter: number) {
+    db.prepare(
+      'UPDATE ai_budget SET retry_after = MAX(retry_after, ?) WHERE id = 1',
+    ).run(retryAfter)
   }
 
   function closeException(
@@ -465,6 +488,29 @@ export function createFinance(
       const state = admission()
       return state.unknown_count > 0n || state.uncertain !== 0n
     },
+
+    creationBillingStatus(jobId: string) {
+      const exception = applicableException()
+      const local = creationBilling.get(
+        exception?.campaign_id ?? null,
+        exception?.operation_id ?? null,
+        jobId,
+      )!
+      const global = admission(totals(), exception)
+      return {
+        accepted: local.accepted === 1,
+        blocking:
+          local.blocking === 1 ||
+          global.unknown_count > 0n ||
+          global.uncertain !== 0n,
+      }
+    },
+
+    retryAfter() {
+      return recordPolicy.get()?.retry_after ?? 0
+    },
+
+    setCooldown,
 
     allowUnknown(
       operationId: string,
@@ -985,10 +1031,7 @@ export function createFinance(
           )
           audit.run(campaignId, operationId, 'blocked', reason, now)
         }
-        if (report.retryAfter !== undefined)
-          db.prepare(
-            'UPDATE ai_budget SET retry_after = MAX(retry_after, ?) WHERE id = 1',
-          ).run(report.retryAfter)
+        if (report.retryAfter !== undefined) setCooldown(report.retryAfter)
         return true
       }).immediate
       try {
@@ -1007,7 +1050,9 @@ export function createFinance(
       reason: string,
     ) {
       db.transaction(() => {
-        db.prepare('UPDATE ai_budget SET blocked = ? WHERE id = 1').run(block)
+        db.prepare(
+          "UPDATE ai_budget SET blocked = ? WHERE id = 1 AND (blocked IS NOT 'reconciliation' OR ? = 'reconciliation')",
+        ).run(block, block)
         audit.run(campaignId, operationId, 'blocked', reason, clock())
       }).immediate()
     },

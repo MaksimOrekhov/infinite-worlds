@@ -247,7 +247,7 @@ export function createCampaignCreationService(
       ReturnType<NonNullable<typeof provider>['prepareBackground']>
     >,
   ) {
-    const { background, jobs } = getStorage()
+    const { background, finance, jobs } = getStorage()
     const heartbeat = setInterval(() => {
       try {
         background.renew(token)
@@ -353,8 +353,9 @@ export function createCampaignCreationService(
           })
           return
         }
-        if (row.next_poll_at > now) {
-          await waitForPoll(Math.min(row.next_poll_at, cutoff) - now, signal)
+        const nextPollAt = Math.max(row.next_poll_at, finance.retryAfter())
+        if (nextPollAt > now) {
+          await waitForPoll(Math.min(nextPollAt, cutoff) - now, signal)
           continue
         }
         const poll = background.reserveGet(token, manual)
@@ -370,11 +371,8 @@ export function createCampaignCreationService(
           observeBackground(token, result.data, result.response.status)
         } catch (error) {
           signal.throwIfAborted()
-          const diagnostic = describeCreationProviderFailure(
-            { phase, step: 'response' },
-            pollSignal,
-            error,
-          )
+          if (!(error instanceof CreationFailure)) throw error
+          const { diagnostic, restriction } = error
           if (diagnostic.httpStatus === 404 || diagnostic.httpStatus === 410) {
             background.terminal(
               token,
@@ -390,7 +388,7 @@ export function createCampaignCreationService(
             return
           }
           if (diagnostic.httpStatus && diagnostic.httpStatus < 500) {
-            background.park(token, true, diagnostic)
+            background.park(token, true, diagnostic, restriction)
             return
           }
         }
@@ -406,14 +404,15 @@ export function createCampaignCreationService(
     } catch (error) {
       try {
         const remote = background.get(token)
+        const providerFailure =
+          error instanceof CreationFailure ? error : undefined
         const diagnostic =
-          error instanceof CreationFailure
-            ? error.diagnostic
-            : describeCreationProviderFailure(
-                { phase, step: 'response' },
-                signal,
-                error,
-              )
+          providerFailure?.diagnostic ??
+          describeCreationProviderFailure(
+            { phase, step: 'response' },
+            signal,
+            error,
+          )
         const code =
           error instanceof GameError
             ? error.code === 'input_unverified'
@@ -424,13 +423,12 @@ export function createCampaignCreationService(
           background.terminal(
             token,
             {
-              outcome: diagnostic.reason,
+              outcome: code === 'provider_busy' ? code : diagnostic.reason,
               terminal: false,
               latencyMs: Math.max(0, clock() - remote.row.sent_at),
               requestId: diagnostic.requestId,
-              ...(code === 'provider_auth' && {
-                block: 'provider_auth' as const,
-              }),
+              block: providerFailure?.restriction?.block,
+              retryAfter: providerFailure?.restriction?.retryAfter,
             },
             diagnostic,
           )

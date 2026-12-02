@@ -766,3 +766,277 @@ it('holds the retained reserve against application limits and locks on a verifie
     storage.close()
   }
 })
+
+it('releases the saved attempt only for its approved unknown and never replays its generator', async () => {
+  let generations = 0
+  const transport = fixture({
+    start() {
+      if (++generations === 2)
+        return backgroundResponse(model, responseId, workshop)
+      throw new Error('Offline connection closed before Response ID')
+    },
+  })
+  const key = randomUUID()
+  const operation = () =>
+    query(
+      "SELECT operation_id, billing_state, actual_nano, reserved_nano, slot_held, provider_response_id FROM usage_records WHERE job_id = ? AND operation = 'generate'",
+      key,
+    ) as { operation_id: string; reserved_nano: number }
+  const audit = (id: string) =>
+    db((connection) =>
+      connection
+        .prepare(
+          'SELECT * FROM ai_finance_audit WHERE operation_id = ? ORDER BY id',
+        )
+        .all(id),
+    )
+  await submit(key)
+  await vi.advanceTimersByTimeAsync(10)
+  expect(await status(key)).toMatchObject({
+    recovery: 'reconcile',
+    error: { retryable: false },
+  })
+  expect((await submit(randomUUID())).json()).toMatchObject({
+    code: 'budget_exceeded',
+  })
+  expect(transport.posts()).toBe(1)
+  expect(transport.counts()).toBe(1)
+  const before = operation()
+  expect(before).toMatchObject({
+    billing_state: 'unknown',
+    actual_nano: null,
+    slot_held: 1,
+    provider_response_id: null,
+  })
+  expect(before.reserved_nano).toBeGreaterThan(0)
+  const oldAudit = audit(before.operation_id)
+  const storage = open()
+  try {
+    expect(
+      storage.finance.allowUnknown(
+        before.operation_id,
+        BigInt(before.reserved_nano),
+        terms,
+        true,
+      ),
+    ).toBe(true)
+  } finally {
+    storage.close()
+  }
+  expect(await status(key)).toMatchObject({
+    recovery: 'edit_reserved',
+    error: { retryable: false },
+  })
+  expect((await submit(key)).json()).toEqual(await status(key))
+  expect(transport.posts()).toBe(1)
+  expect(transport.counts()).toBe(1)
+  expect(operation()).toEqual(before)
+  expect(audit(before.operation_id)).toEqual([
+    ...oldAudit,
+    expect.objectContaining({ event: 'manual_billing_allowed' }),
+  ])
+
+  const next = randomUUID()
+  await submit(next)
+  await vi.advanceTimersByTimeAsync(10)
+  expect(await status(next)).toMatchObject({ status: 'ready' })
+  expect(generations).toBe(2)
+  expect(operation()).toEqual(before)
+
+  const interrupted = randomUUID()
+  await submit(interrupted)
+  await vi.advanceTimersByTimeAsync(10)
+  expect(await status(interrupted)).toMatchObject({ recovery: 'reconcile' })
+  expect(await status(key)).toMatchObject({ recovery: 'reconcile' })
+  expect((await submit(randomUUID())).json()).toMatchObject({
+    code: 'budget_exceeded',
+  })
+  expect((await submit(key)).json()).toMatchObject({
+    recovery: 'reconcile',
+    error: { retryable: false },
+  })
+  expect(generations).toBe(3)
+  expect(transport.counts()).toBe(4)
+  expect(operation()).toEqual(before)
+})
+
+function rateLimited(code: string, retryAfter?: string) {
+  return Response.json(
+    { error: { code, message: 'Offline rate limit' } },
+    {
+      status: 429,
+      headers: {
+        'x-request-id': 'req_rate_limit',
+        ...(retryAfter && { 'retry-after': retryAfter }),
+      },
+    },
+  )
+}
+
+it('persists Retry-After from a generator POST and refuses allowance until the cooldown expires', async () => {
+  const started = Date.now()
+  const transport = fixture({
+    start: () => rateLimited('rate_limit_exceeded', '20'),
+  })
+  const key = randomUUID()
+  await submit(key)
+  await vi.advanceTimersByTimeAsync(10)
+  expect(await status(key)).toMatchObject({
+    error: { code: 'provider_busy', retryable: false },
+    recovery: 'reconcile',
+    diagnostic: { reason: 'http_error' },
+  })
+  expect(query('SELECT blocked, retry_after FROM ai_budget')).toEqual({
+    blocked: null,
+    retry_after: started + 20_000,
+  })
+  const reserve = query(
+    "SELECT operation_id, reserved_nano, billing_state, actual_nano, slot_held, provider_request_id FROM usage_records WHERE operation = 'generate'",
+  ) as { operation_id: string; reserved_nano: number }
+  expect(reserve).toMatchObject({
+    billing_state: 'unknown',
+    actual_nano: null,
+    slot_held: 1,
+    provider_request_id: 'req_rate_limit',
+  })
+  const storage = open()
+  const accept = () =>
+    storage.finance.allowUnknown(
+      reserve.operation_id,
+      BigInt(reserve.reserved_nano),
+      terms,
+      true,
+    )
+  try {
+    expect(() => accept()).toThrow()
+    expect((await submit(randomUUID())).statusCode).toBe(429)
+    expect(transport.counts()).toBe(1)
+    expect(transport.posts()).toBe(1)
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(accept()).toBe(true)
+    expect(await status(key)).toMatchObject({
+      recovery: 'edit_reserved',
+      error: { retryable: false },
+    })
+  } finally {
+    storage.close()
+  }
+})
+
+it('persists a retrieve 429 HTTP-date through restart and holds GET and paid work until it expires', async () => {
+  const started = Date.now()
+  const retryUntil = Math.ceil(started / 1000) * 1000 + 26_000
+  const first = fixture({
+    retrieve: () =>
+      rateLimited('rate_limit_exceeded', new Date(retryUntil).toUTCString()),
+  })
+  const key = randomUUID()
+  await submit(key)
+  await vi.advanceTimersByTimeAsync(3000)
+  expect(await status(key)).toMatchObject({
+    error: { code: 'provider_busy', retryable: false },
+    recovery: 'recover_background',
+  })
+  expect(first.gets()).toBe(1)
+  expect(first.posts()).toBe(1)
+  expect(query('SELECT retry_after FROM ai_budget')).toEqual({
+    retry_after: retryUntil,
+  })
+  expect(
+    query(
+      "SELECT billing_state, actual_nano, slot_held, provider_response_id, provider_request_id FROM usage_records WHERE operation = 'generate'",
+    ),
+  ).toMatchObject({
+    billing_state: 'dispatching',
+    actual_nano: null,
+    slot_held: 1,
+    provider_response_id: responseId,
+    provider_request_id: 'req_offline',
+  })
+  await app!.close()
+  const second = fixture({
+    retrieve: () => backgroundResponse(model, responseId, workshop),
+  })
+  await app!.ready()
+  await vi.advanceTimersByTimeAsync(9000)
+  expect(await recover(key)).toMatchObject({
+    recovery: 'recover_background',
+    error: { code: 'provider_busy' },
+  })
+  expect((await submit(randomUUID())).statusCode).toBe(429)
+  expect(second.sent).toEqual([])
+  await vi.advanceTimersByTimeAsync(retryUntil - Date.now())
+  await recover(key)
+  await vi.advanceTimersByTimeAsync(10)
+  expect(await status(key)).toMatchObject({ recovery: 'resume_opening' })
+  expect(second.gets()).toBe(1)
+  expect(second.posts()).toBe(0)
+  expect(second.counts()).toBe(0)
+  expect(
+    query(
+      "SELECT billing_state, actual_nano FROM usage_records WHERE operation = 'generate'",
+    ),
+  ).toMatchObject({ billing_state: 'settled', actual_nano: 1_900_000 })
+})
+
+it.each([
+  ['POST', 'insufficient_quota'],
+  ['POST', 'billing_hard_limit_reached'],
+  ['GET', 'insufficient_quota'],
+  ['GET', 'billing_hard_limit_reached'],
+])(
+  'retains the financial exposure when %s returns %s',
+  async (method, code) => {
+    const atPost = method === 'POST'
+    let observedAt = 0
+    const reject = () => {
+      observedAt = Date.now()
+      return rateLimited(code)
+    }
+    const transport = fixture(atPost ? { start: reject } : { retrieve: reject })
+    const key = randomUUID()
+    await submit(key)
+    await vi.advanceTimersByTimeAsync(atPost ? 10 : 2200)
+    expect(await status(key)).toMatchObject({
+      error: { code: 'provider_auth', retryable: false },
+      recovery: atPost ? 'reconcile' : 'recover_background',
+    })
+    expect(query('SELECT blocked, retry_after FROM ai_budget')).toMatchObject({
+      blocked: 'provider_auth',
+      retry_after: observedAt + 1000,
+    })
+    const charge = query(
+      "SELECT operation_id, reserved_nano, billing_state, actual_nano, slot_held FROM usage_records WHERE operation = 'generate'",
+    ) as {
+      operation_id: string
+      reserved_nano: number
+    }
+    expect(charge).toMatchObject({
+      billing_state: atPost ? 'unknown' : 'dispatching',
+      actual_nano: null,
+      slot_held: 1,
+    })
+    expect(charge.reserved_nano).toBeGreaterThan(0)
+    expect(transport.posts()).toBe(1)
+    expect(transport.gets()).toBe(atPost ? 0 : 1)
+    await vi.advanceTimersByTimeAsync(2000)
+    const storage = open()
+    try {
+      expect(() =>
+        storage.finance.allowUnknown(
+          charge.operation_id,
+          BigInt(charge.reserved_nano),
+          terms,
+          true,
+        ),
+      ).toThrow()
+    } finally {
+      storage.close()
+    }
+    expect((await submit(randomUUID())).json()).toMatchObject({
+      code: 'provider_auth',
+    })
+    expect(transport.counts()).toBe(1)
+    expect(transport.posts()).toBe(1)
+  },
+)
