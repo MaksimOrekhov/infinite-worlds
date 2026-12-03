@@ -94,6 +94,8 @@ export function createGameMaster(options: {
   const client = new OpenAI({
     apiKey: options.apiKey,
     baseURL: 'https://api.openai.com/v1',
+    organization: null,
+    project: null,
     maxRetries: 0,
     logLevel: 'off',
     fetch: async (url, init) => {

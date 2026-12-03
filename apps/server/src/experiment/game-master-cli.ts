@@ -1,8 +1,8 @@
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { createInterface } from 'node:readline/promises'
 import { stdin, stdout } from 'node:process'
-import { parseArgs } from 'node:util'
+import { parseArgs, parseEnv } from 'node:util'
 import { claimLocalSpending } from '../ai/local-spending.ts'
 import { resolveDatabasePath } from '../storage/database.ts'
 import { createGameMaster } from './game-master.ts'
@@ -86,7 +86,6 @@ async function main() {
     )
     return
   }
-  const apiKey = process.env.OPENAI_API_KEY?.trim()
   const credit = values['confirmed-credit-nano'] ?? ''
   const application = values['application-nano'] ?? ''
   const evidence = values.evidence?.trim() ?? ''
@@ -96,7 +95,6 @@ async function main() {
     process.env.VITEST ||
     !stdin.isTTY ||
     !stdout.isTTY ||
-    !apiKey ||
     !/^[1-9][0-9]{0,15}$/u.test(credit) ||
     !/^[1-9][0-9]{0,15}$/u.test(application) ||
     evidence.length < 8 ||
@@ -105,6 +103,12 @@ async function main() {
     throw new Error(
       'Для живой игры требуется отдельное подтверждение, сверенный кредит и интерактивный терминал.',
     )
+  const credentials = resolveDatabasePath('.local/openai-pilot.env')
+  const apiKey = existsSync(credentials)
+    ? parseEnv(readFileSync(credentials, 'utf8')).OPENAI_API_KEY?.trim()
+    : undefined
+  if (!apiKey)
+    throw new Error('В локальном .local/openai-pilot.env отсутствует API-ключ.')
   const spending = claimLocalSpending('experiment')
   const abort = new AbortController()
   const stop = () => abort.abort()
