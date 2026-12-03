@@ -17,6 +17,7 @@
     "db:migrate": "pnpm --filter @infinite-worlds/server db:migrate",
     "db:backup": "pnpm --filter @infinite-worlds/server db:backup",
     "ai:benchmark": "pnpm --filter @infinite-worlds/contracts build && node --env-file-if-exists=.env apps/server/src/ai/benchmark.ts",
+    "ai:game-master": "pnpm --filter @infinite-worlds/contracts build && node apps/server/src/experiment/game-master-cli.ts",
     "ai:ledger": "pnpm --filter @infinite-worlds/contracts build && node --env-file-if-exists=.env apps/server/src/storage/finance-cli.ts"
   },
   "devDependencies": {
