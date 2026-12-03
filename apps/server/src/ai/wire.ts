@@ -228,7 +228,9 @@ export function requestDigest(request: AttestedRequest) {
   return createHash('sha256').update(JSON.stringify(request)).digest('hex')
 }
 
-export function tokenCountRequest(request: AttestedRequest) {
+export function tokenCountRequest(
+  request: OpenAI.Responses.InputTokenCountParams,
+) {
   const { model, input, text, reasoning, tools, truncation } = request
   // The SDK accepts the input's content-level cache breakpoint. The
   // generation-only cache settings are outside the input-count contract.

@@ -21,6 +21,7 @@ import {
 
 import { benchmarkSamples as samples, type Sample } from './benchmark-cases.ts'
 import { GameError } from '../game/game-error.ts'
+import { claimLocalSpending } from './local-spending.ts'
 
 function profile(sample: Sample): ModelProfile {
   return {
@@ -77,10 +78,15 @@ async function run(requested: string | undefined, maximum: string | undefined) {
       'Benchmark requires OpenAI mode and approved input attestations',
     )
   const budget = BigInt(requested)
-  await runBenchmark(config, budget, {
-    path: resolveDatabasePath('.local/data/openai-benchmark.sqlite'),
-    write: (entry) => console.log(JSON.stringify(entry)),
-  })
+  const spending = claimLocalSpending('benchmark')
+  try {
+    await runBenchmark(config, budget, {
+      path: resolveDatabasePath('.local/data/openai-benchmark.sqlite'),
+      write: (entry) => console.log(JSON.stringify(entry)),
+    })
+  } finally {
+    spending.close()
+  }
 }
 
 class BenchmarkLedgerError extends Error {
